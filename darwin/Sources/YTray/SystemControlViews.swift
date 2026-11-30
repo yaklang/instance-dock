@@ -96,7 +96,7 @@ struct ComputerControlPermissionView: View {
                 Text("当前是临时签名开发包，重建后 macOS 可能拒绝旧授权。请使用固定签名的开发构建，再在权限列表中重新添加本应用一次。")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
-            Text(message.isEmpty ? "授权后点“检查并开启”；若系统提示需要重启，点“重启并应用权限”。重开后会回到电脑控制页面，控制会话保持关闭。" : message)
+            Text(message.isEmpty ? "授权后点“检查并开启”。若系统提示需要重启，点“重启并应用权限”，重开后会回到电脑控制页面。" : message)
                 .font(.caption).foregroundStyle(message.isEmpty ? Color.secondary : Color.red)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -206,6 +206,10 @@ struct SystemControlPage: View {
     @State private var copied = false
     @State private var showPermissions = false
     @State private var showTools = false
+    @State private var confirmAuthorizationRefresh = false
+    @State private var refreshingAuthorization = false
+    @State private var authorizationRefreshed = false
+    @State private var authorizationError = ""
 
     var body: some View {
         ScrollView {
@@ -216,7 +220,7 @@ struct SystemControlPage: View {
                         Image(systemName: "desktopcomputer").font(.system(size: 26)).foregroundStyle(Brand.orange)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(controller.statusText).font(.headline)
-                            Text(controller.isActive ? (controller.busy ? "正在操作，请留意屏幕提示" : "等待 AI 连接 · 可随时停止") : "开启后复制配置，连接你的 AI 客户端")
+                            Text(controller.isActive ? (controller.busy ? "正在操作，请留意屏幕提示" : "等待 AI 连接 · 可随时停止") : "关闭期间暂停接入。重新开启后可沿用原 MCP 配置。")
                                 .font(.callout).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -242,7 +246,10 @@ struct SystemControlPage: View {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(text, forType: .string)
                             copied = true
-                        }.disabled(controller.phase != .running || mcp.phase != .running)
+                        }.disabled(refreshingAuthorization || controller.phase != .running || mcp.phase != .running)
+                        Button("刷新授权") { confirmAuthorizationRefresh = true }
+                            .disabled(refreshingAuthorization || controller.phase == .starting)
+                            .help("更换电脑控制的 MCP 凭据")
                         Button("查看 MCP 工具") { showTools = true }
                         Spacer()
                         if mcp.phase != .running {
@@ -251,6 +258,13 @@ struct SystemControlPage: View {
                             Label("本地服务已就绪", systemImage: "checkmark.circle.fill")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
+                    }
+                    if authorizationRefreshed {
+                        Text(controller.phase == .running ? "授权已刷新。请复制新配置并更新 MCP 客户端。" : "授权已刷新。开启电脑控制后可复制新配置。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if !authorizationError.isEmpty {
+                        Text(authorizationError).font(.callout).foregroundStyle(.red)
                     }
                 }
                 .padding(18).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
@@ -295,7 +309,7 @@ struct SystemControlPage: View {
                         Text("网页需填写完整来源，例如 https://example.com。修改接入方式需先停止控制。")
                             .font(.caption).foregroundStyle(.secondary)
                         if let expiry = controller.expiresAt, controller.isActive {
-                            Text("本次控制到 \(expiry.formatted(date: .omitted, time: .shortened)) 自动结束；停止后配置立即失效。")
+                            Text("本次控制到 \(expiry.formatted(date: .omitted, time: .shortened)) 自动暂停。重新开启后可沿用原 MCP 配置。")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }.padding(.top, 12)
@@ -342,6 +356,12 @@ struct SystemControlPage: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { controller.refreshHostPermissions() }
+        .alert("刷新电脑控制授权", isPresented: $confirmAuthorizationRefresh) {
+            Button("取消", role: .cancel) {}
+            Button("刷新授权", role: .destructive) { refreshAuthorization() }
+        } message: {
+            Text("旧 MCP 配置会立即失效。你需要复制新配置并更新已接入的客户端。")
+        }
         .sheet(isPresented: $showPermissions) { ComputerControlPermissionView(controller: controller) }
         .sheet(isPresented: $showTools) {
             VStack(alignment: .trailing, spacing: 0) {
@@ -357,6 +377,22 @@ struct SystemControlPage: View {
         .onChange(of: controller.phase) { _, phase in
             copied = false
             if phase == .stopped || phase == .failed { inspection.reset(); selectedWindow = "" }
+        }
+    }
+
+    private func refreshAuthorization() {
+        refreshingAuthorization = true
+        authorizationRefreshed = false
+        authorizationError = ""
+        Task {
+            defer { refreshingAuthorization = false }
+            do {
+                try await controller.refreshAuthorization()
+                copied = false
+                authorizationRefreshed = true
+            } catch {
+                authorizationError = error.localizedDescription
+            }
         }
     }
 

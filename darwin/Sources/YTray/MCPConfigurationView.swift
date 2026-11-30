@@ -25,7 +25,7 @@ struct MCPToolDescription: Identifiable {
         "scroll": ("滚动", "在指定窗口或桌面坐标滚动。"),
         "check_permissions": ("权限检查", "读取 macOS 实际报告的系统权限状态。"),
         "system_status": ("控制状态", "查看当前桌面会话、到期时间和权限状态。"),
-        "end_session": ("结束控制", "停止当前电脑控制会话，撤销临时接入令牌。"),
+        "end_session": ("结束控制", "暂停电脑控制。重新开启后可沿用原 MCP 配置。"),
     ]
 
     static func from(_ definition: [String: Any]) -> Self? {
@@ -206,7 +206,7 @@ struct MCPConfigurationView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 10) {
                         Label("电脑控制尚未开启", systemImage: "desktopcomputer").font(.headline)
-                        Text("开启电脑控制并授予系统权限后，这里会生成临时会话配置。关闭控制后令牌立即失效。")
+                        Text("开启电脑控制并授予系统权限后，即可复制 MCP 配置。重新开启会沿用已有凭据。")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         Button("电脑控制设置…", action: openComputerSettings)
                     }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
