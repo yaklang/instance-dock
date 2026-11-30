@@ -41,6 +41,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         configureStatusItem()
         DiagnosticLog.info("app.startup", "configuring edge widget")
         mcp.startIfEnabled()
+        Task { [weak self] in await self?.store.systemControl.restoreIfEnabled() }
         edgeDock.update()
         let presentsManager = AppLaunchPolicy.shouldPresentManager(
             event: NSAppleEventManager.shared().currentAppleEvent, arguments: CommandLine.arguments)
@@ -133,7 +134,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.stopMCPService()
         appUpdater.stop()
         DiagnosticLog.info("app.exit", "application will terminate")
-        store.systemControl.stop()
+        store.systemControl.shutDown()
         mcp.stop()
     }
 

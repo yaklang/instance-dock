@@ -15,7 +15,8 @@ func runSystemControlSmoke(application: NSApplication) {
     Task { @MainActor in
         let suite = "io.yaklang.ytray.system-smoke.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
-        let controller = SystemControlController(defaults: defaults)
+        let credentialsDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        let controller = SystemControlController(applicationDirectory: credentialsDirectory, defaults: defaults)
         let testForeground = CommandLine.arguments.contains("--system-control-test-foreground")
         controller.allowForegroundDraft = testForeground
         var externalProcess: Process?
@@ -253,7 +254,7 @@ func runSystemControlSmoke(application: NSApplication) {
                 status = steps.allSatisfy { $0["passed"] as? Bool == true } ? "passed" : "failed"
             }
             _ = try await call("12-end-session", "end_session")
-            check("stop revocation", controller.phase == .stopped && controller.configurationJSON(port: 51373) == nil, detail: "session ended and credential revoked")
+            check("paused access", controller.phase == .stopped && controller.configurationJSON(port: 51373) == nil, detail: "session ended and MCP access paused")
         } catch {
             status = "failed"
             controller.stop()
@@ -268,6 +269,7 @@ func runSystemControlSmoke(application: NSApplication) {
         print("system smoke status=\(status)")
         controller.stop()
         defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: credentialsDirectory)
         if let process = externalProcess, process.isRunning { process.terminate() }
         fixture.window.close()
         application.terminate(nil)

@@ -32,6 +32,8 @@ namespace YTray.Tests
             }
             foreach (var name in new[] { "click", "type_text", "press_key", "scroll" })
                 Assert.AreEqual("string", (string?)tools.Single(tool => (string?)tool["name"] == name)["inputSchema"]?["properties"]?["state_id"]?["type"]);
+            foreach (var name in new[] { "get_window_state", "launch_app", "open_folder", "activate_window", "click", "type_text", "press_key", "scroll", "drag", "set_window_bounds" })
+                Assert.AreEqual("background", (string?)tools.Single(tool => (string?)tool["name"] == name)["inputSchema"]?["properties"]?["delivery_mode"]?["default"], name);
             var key = tools.Single(t => (string)t["name"]! == "press_key");
             ControlJson.Validate(new JObject { ["window_id"] = 42, ["key"] = "ctrl+l" }, (JObject)key["inputSchema"]!);
             var folder = tools.Single(t => (string)t["name"]! == "open_folder");
@@ -153,7 +155,9 @@ namespace YTray.Tests
                 var status = await Call("system_status", new JObject()); AssertOkay(status);
                 Assert.AreEqual(YTray.Core.YTrayBuildInfo.BuildId, (string?)status["structuredContent"]?["build_id"]);
                 Assert.AreEqual((string?)status["structuredContent"]?["build_id"], (string?)status["structuredContent"]?["worker_build_id"], "The MCP host and input worker must run the same build");
-                var launched = await Call("launch_app", new JObject { ["app"] = executable });
+                var denied = await Call("launch_app", new JObject { ["app"] = executable });
+                Assert.AreEqual("ForegroundRequired", (string?)denied["structuredContent"]?["error"]?["code"]);
+                var launched = await Call("launch_app", new JObject { ["app"] = executable, ["delivery_mode"] = "foreground" });
                 AssertOkay(launched);
                 var state = (JObject)launched["structuredContent"]!;
                 var window = state.Value<long>("window_id"); Assert.AreNotEqual(0L, window);
@@ -164,7 +168,7 @@ namespace YTray.Tests
                 Assert.AreEqual(window, GetForegroundWindow().ToInt64());
                 AssertFresh(launched, window);
                 ShowWindow(new IntPtr(window), 6);
-                var reused = await Call("launch_app", new JObject { ["app"] = executable });
+                var reused = await Call("launch_app", new JObject { ["app"] = executable, ["delivery_mode"] = "foreground" });
                 AssertOkay(reused); AssertFresh(reused, window);
                 Assert.IsTrue(reused["structuredContent"]!.Value<bool>("reused_window"));
                 Assert.AreEqual(1, ((JArray)reused["structuredContent"]!["windows"]!).Count);
@@ -172,20 +176,20 @@ namespace YTray.Tests
                 var tree = Text(reused);
                 var messageRow = System.Text.RegularExpressions.Regex.Match(tree, @"\[(\d+)\] Edit.*Message"); Assert.IsTrue(messageRow.Success, tree);
                 var worker = controller.WorkerProcessId;
-                var typed = await Call("type_text", new JObject { ["window_id"] = window, ["element_index"] = int.Parse(messageRow.Groups[1].Value), ["text"] = "你好 YTray 🚀" });
+                var typed = await Call("type_text", new JObject { ["window_id"] = window, ["element_index"] = int.Parse(messageRow.Groups[1].Value), ["text"] = "你好 YTray 🚀", ["delivery_mode"] = "foreground" });
                 AssertOkay(typed); AssertFresh(typed, window);
                 Assert.AreEqual("你好 YTray 🚀", JObject.Parse(File.ReadAllText(file)).Value<string>("text"));
                 Assert.AreEqual(worker, controller.WorkerProcessId, "Reading the caret after typing must keep the input worker alive");
-                var selected = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "ctrl+a", ["include_screenshot"] = false });
+                var selected = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "ctrl+a", ["include_screenshot"] = false, ["delivery_mode"] = "foreground" });
                 AssertOkay(selected);
                 Assert.AreEqual("focused", (string?)selected["structuredContent"]!["focus"]?["status"], Text(selected));
                 Assert.AreEqual("selected", (string?)selected["structuredContent"]!["focus"]?["selection_state"], Text(selected));
                 StringAssert.Contains(Text(selected), "selected: \"你好 YTray 🚀\"");
                 Assert.AreEqual(worker, controller.WorkerProcessId, "Reading the selection must keep the input worker alive");
                 Assert.AreEqual("你好 YTray 🚀".Length, JObject.Parse(File.ReadAllText(file)).Value<int>("selectionLength"));
-                AssertOkay(await Call("type_text", new JObject { ["window_id"] = window, ["text"] = "替换成功" }));
+                AssertOkay(await Call("type_text", new JObject { ["window_id"] = window, ["text"] = "替换成功", ["delivery_mode"] = "foreground" }));
                 Assert.AreEqual("替换成功", JObject.Parse(File.ReadAllText(file)).Value<string>("text"));
-                var keyed = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter", ["include_screenshot"] = true });
+                var keyed = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter", ["include_screenshot"] = true, ["delivery_mode"] = "foreground" });
                 AssertOkay(keyed); AssertFresh(keyed, window, image: true);
                 Assert.AreEqual(1, JObject.Parse(File.ReadAllText(file)).Value<int>("submissions"));
                 Assert.AreEqual(window, GetForegroundWindow().ToInt64());
@@ -203,14 +207,14 @@ namespace YTray.Tests
                 Assert.IsFalse(Text(scopedField).Contains("Increment"), Text(scopedField));
                 var field = System.Text.RegularExpressions.Regex.Match(Text(scopedField), @"\[(\d+)\] Edit.*Message"); Assert.IsTrue(field.Success, Text(scopedField));
                 var filled = await Call("type_text", new JObject { ["window_id"] = window, ["element_index"] = int.Parse(field.Groups[1].Value),
-                    ["text"] = "组合替换 🚀", ["replace"] = true, ["submit"] = true, ["include_screenshot"] = false });
+                    ["text"] = "组合替换 🚀", ["replace"] = true, ["submit"] = true, ["include_screenshot"] = false, ["delivery_mode"] = "foreground" });
                 AssertOkay(filled); AssertFresh(filled, window, image: false);
                 Assert.AreEqual("组合替换 🚀", JObject.Parse(File.ReadAllText(file)).Value<string>("text"));
                 Assert.AreEqual(2, JObject.Parse(File.ReadAllText(file)).Value<int>("submissions"));
                 Assert.AreEqual("YTray Control Fixture · Submitted 2", (string?)filled["structuredContent"]!["title"], "A changed caption must not retain the driver's previous title");
                 Assert.IsFalse(((JArray)filled["content"]!).Any(c => (string?)c["type"] == "image"));
                 Assert.IsNull(filled["structuredContent"]!["tree_markdown"], "The default context must not duplicate its tree");
-                var scrolled = await Call("scroll", new JObject { ["window_id"] = window, ["direction"] = "down", ["amount"] = 3, ["include_screenshot"] = false });
+                var scrolled = await Call("scroll", new JObject { ["window_id"] = window, ["direction"] = "down", ["amount"] = 3, ["include_screenshot"] = false, ["delivery_mode"] = "foreground" });
                 AssertOkay(scrolled);
                 Assert.IsTrue(JObject.Parse(File.ReadAllText(file)).Value<double>("scroll") > 0, "Window-centered scroll must work from a text-only observation");
                 Assert.IsFalse(((JArray)scrolled["content"]!).Any(c => (string?)c["type"] == "image"));
@@ -222,22 +226,22 @@ namespace YTray.Tests
                 var full = await Call("get_window_state", new JObject { ["window_id"] = window, ["detail"] = "full", ["include_screenshot"] = false });
                 AssertOkay(full); StringAssert.Contains((string)full["structuredContent"]!["tree_markdown"]!, "Message");
                 ShowWindow(new IntPtr(window), 6);
-                var activated = await Call("activate_window", new JObject { ["window_id"] = window });
+                var activated = await Call("activate_window", new JObject { ["window_id"] = window, ["delivery_mode"] = "foreground" });
                 AssertOkay(activated); AssertFresh(activated, window); Assert.AreEqual(window, GetForegroundWindow().ToInt64());
                 // End only the underlying driver context, just as a long-idle native
                 // session does. The public API must repair it without a setup call.
                 var beforeHeal = File.ReadAllText(file);
                 await controller.CallNativeAsync("end_session", new JObject(), CancellationToken.None);
-                var healed = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter" });
+                var healed = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter", ["delivery_mode"] = "foreground" });
                 AssertOkay(healed); AssertFresh(healed, window);
                 Assert.AreEqual(3, JObject.Parse(File.ReadAllText(file)).Value<int>("submissions"), beforeHeal + "\n" + File.ReadAllText(file) + "\nForeground=" + GetForegroundWindow().ToInt64() + " target=" + window);
                 Assert.AreEqual(configuration, controller.ConfigurationJSON);
                 using (var driver = Process.GetProcessById(controller.WorkerProcessId!.Value)) { driver.Kill(); driver.WaitForExit(3000); }
-                var reconnected = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter" });
+                var reconnected = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "enter", ["delivery_mode"] = "foreground" });
                 AssertOkay(reconnected); AssertFresh(reconnected, window);
                 Assert.AreEqual(4, JObject.Parse(File.ReadAllText(file)).Value<int>("submissions"));
                 Assert.AreEqual(configuration, controller.ConfigurationJSON);
-                var second = await Call("launch_app", new JObject { ["app"] = executable, ["new_window"] = true });
+                var second = await Call("launch_app", new JObject { ["app"] = executable, ["new_window"] = true, ["delivery_mode"] = "foreground" });
                 AssertOkay(second);
                 var secondWindow = second["structuredContent"]!.Value<long>("window_id");
                 var secondItem = ((JArray)second["structuredContent"]!["windows"]!).Single(w => w.Value<long>("window_id") == secondWindow);
@@ -248,10 +252,17 @@ namespace YTray.Tests
                 var button = System.Text.RegularExpressions.Regex.Match(Text(second), @"\[(\d+)\] Button.*Increment");
                 Assert.IsTrue(button.Success, Text(second));
                 var secondFile = Path.Combine(Path.GetTempPath(), "ytray-launched-fixture-" + secondFixture.Id + ".json");
-                WindowsNativeInput.Press(new IntPtr(secondWindow), "f2", Array.Empty<string>(), true);
-                for (var attempt = 0; attempt < 20 && JObject.Parse(File.ReadAllText(secondFile)).Value<string>("buttonLabel") != "Renamed"; attempt++)
-                    await Task.Delay(25);
-                Assert.AreEqual("Renamed", JObject.Parse(File.ReadAllText(secondFile)).Value<string>("buttonLabel"));
+                var renameButton = secondFile + ".rename-button";
+                var renamed = false;
+                try {
+                    File.WriteAllText(renameButton, "");
+                    for (var attempt = 0; attempt < 80 && !renamed; attempt++) {
+                        try { renamed = JObject.Parse(File.ReadAllText(secondFile)).Value<string>("buttonLabel") == "Renamed"; }
+                        catch (Exception error) when (error is IOException or Newtonsoft.Json.JsonReaderException) { }
+                        if (!renamed) await Task.Delay(25);
+                    }
+                } finally { File.Delete(renameButton); }
+                Assert.IsTrue(renamed, "The fixture did not apply the out-of-band label change.");
                 var stale = await Call("click", new JObject { ["window_id"] = secondWindow, ["element_index"] = int.Parse(button.Groups[1].Value), ["include_screenshot"] = false });
                 Assert.IsTrue(stale.Value<bool>("isError"), Text(stale));
                 Assert.AreEqual("ElementChanged", (string?)stale["structuredContent"]?["error"]?["code"]);

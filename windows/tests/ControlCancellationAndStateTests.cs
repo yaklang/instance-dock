@@ -71,7 +71,8 @@ namespace YTray.Tests
                 JObject Click(JObject state) => new JObject { ["window_id"] = window, ["element_index"] = Index(state, "Button", "Increment"),
                     ["state_id"] = StateId(state), ["include_screenshot"] = false };
 
-                var original = await Call(first, "activate_window", Window());
+                var activation = Window(); activation["delivery_mode"] = "foreground";
+                var original = await Call(first, "activate_window", activation);
                 Okay(original);
                 var secondRead = await Call(second, "get_window_state", new JObject { ["window_id"] = window, ["include_screenshot"] = false, ["query"] = "Message" });
                 Okay(secondRead);
@@ -150,7 +151,8 @@ namespace YTray.Tests
                 await hook.Ready.Task;
                 using (var stopped = await PostAsync(second, endpoint, Request(202, "type_text", new JObject {
                     ["window_id"] = window, ["element_index"] = Index(typed, "Edit", "Message"), ["state_id"] = StateId(typed),
-                    ["text"] = "Must never be typed", ["replace"] = true, ["submit"] = true, ["include_screenshot"] = false, ["task_id"] = taskId
+                    ["text"] = "Must never be typed", ["replace"] = true, ["submit"] = true, ["include_screenshot"] = false,
+                    ["task_id"] = taskId, ["delivery_mode"] = "foreground"
                 }))) {
                     Assert.AreEqual(HttpStatusCode.Accepted, stopped.StatusCode);
                     Assert.AreEqual("", await stopped.Content.ReadAsStringAsync());
@@ -166,7 +168,8 @@ namespace YTray.Tests
                 Assert.IsTrue(cancelledStage.Value<bool>("selection_sent"));
                 Assert.AreNotEqual(true, cancelledStage.Value<bool?>("text_sent"));
                 const string otherTask = "test-unrelated-task";
-                JObject Resume(string task = taskId) => new JObject { ["window_id"] = window, ["task_id"] = task, ["resume_from"] = checkpoint.Id };
+                JObject Resume(string task = taskId) => new JObject { ["window_id"] = window, ["task_id"] = task, ["resume_from"] = checkpoint.Id,
+                    ["delivery_mode"] = "foreground" };
                 var unrelated = await Call(first, "activate_window", Resume(otherTask));
                 Assert.AreEqual("TaskCheckpointChanged", (string?)unrelated["structuredContent"]?["error"]?["code"]);
                 var readback = await Call(first, "get_window_state", new JObject { ["window_id"] = window, ["task_id"] = otherTask });
@@ -247,7 +250,7 @@ namespace YTray.Tests
             var width = state.Value<int>("image_width"); var height = state.Value<int>("image_height");
             Assert.IsTrue(width > 0 && height > 0, "Coordinate input requires a real image");
             return new JObject { ["window_id"] = window, ["state_id"] = StateId(result),
-                ["include_screenshot"] = true,
+                ["include_screenshot"] = true, ["delivery_mode"] = "foreground",
                 ["x"] = (button.Value<double>("x") + button.Value<double>("width") / 2 - bounds.Value<int>("x")) * width / bounds.Value<int>("width"),
                 ["y"] = (button.Value<double>("y") + button.Value<double>("height") / 2 - bounds.Value<int>("y")) * height / bounds.Value<int>("height") };
         }

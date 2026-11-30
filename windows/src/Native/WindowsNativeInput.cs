@@ -22,6 +22,11 @@ namespace YTray.Native
             if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input))) != inputs.Length)
                 throw new ControlException("InputFailed", "Windows 未能完整发送输入，请重新观察；必要时使用“修复控制权限”。", "Unknown");
         }
+        internal static bool TrySendEmptyMouseInput()
+        {
+            // An INPUT_MOUSE packet with no flags does not move the pointer or press a button.
+            return SendInput(1, new Input[1], Marshal.SizeOf(typeof(Input))) == 1;
+        }
         internal static ushort KeyCode(string input)
         {
             var key = input.Trim().ToLowerInvariant();

@@ -21,7 +21,7 @@ final class SystemControlTests: XCTestCase {
         XCTAssertEqual(SystemControlController.errorSummary(["content": [["type": "text", "text": "Legacy failure\nAX tree"]]]), "Legacy failure")
     }
 
-    func testSessionRequiresNativeStartAndRevokesBearerOnStopAndRestart() async throws {
+    func testClosingControlPausesAccessAndReopeningReusesTheBearer() async throws {
         let (controller, fake, defaults) = try fixture()
         defer { controller.stop(); defaults.removePersistentDomain(forName: fake.suite) }
         let http0 = await controller.handleHTTP(request(), port: 51373)
@@ -37,9 +37,71 @@ final class SystemControlTests: XCTestCase {
         XCTAssertEqual(http2.status, 401)
         await controller.start()
         XCTAssertEqual(controller.phase, .running, controller.lastError)
-        XCTAssertNotEqual(try bearer(controller), first)
+        XCTAssertEqual(try bearer(controller), first)
         let http3 = await controller.handleHTTP(request(token: first), port: 51373)
-        XCTAssertEqual(http3.status, 401)
+        XCTAssertEqual(http3.status, 200)
+    }
+
+    func testRelaunchReusesConfigurationAndRestoresOnlyEnabledControlWithSystemGrants() async throws {
+        let (controller, fake, defaults) = try fixture()
+        defer { controller.shutDown(); defaults.removePersistentDomain(forName: fake.suite) }
+        await controller.restoreIfEnabled()
+        XCTAssertEqual(fake.starts, 0)
+        await controller.start()
+        let configuration = try XCTUnwrap(controller.configurationJSON(port: 51373))
+        let token = try bearer(controller)
+        let sessionID = controller.sessionID
+        controller.shutDown()
+        XCTAssertEqual(controller.phase, .stopped)
+
+        var grants = ComputerControlPermissions(accessibility: true, screenRecording: false)
+        let restoredDefaults = try XCTUnwrap(UserDefaults(suiteName: fake.suite))
+        let restoredBackend = FakeDesktopBackend(suite: fake.suite)
+        let restored = SystemControlController(applicationDirectory: fake.applicationDirectory, defaults: restoredDefaults,
+            readHostPermissions: { grants }, hostBundleID: { "io.yaklang.ytray.dev" }, factory: { restoredBackend })
+        defer { restored.stop() }
+
+        await restored.restoreIfEnabled()
+        XCTAssertEqual(restoredBackend.starts, 0)
+        XCTAssertNil(restored.configurationJSON(port: 51373))
+        grants.screenRecording = true
+        await restored.restoreIfEnabled()
+        XCTAssertEqual(restored.phase, .running, restored.lastError)
+        XCTAssertEqual(restored.configurationJSON(port: 51373), configuration)
+        XCTAssertNotEqual(restored.sessionID, sessionID)
+        let reused = await restored.handleHTTP(request(token: token), port: 51373)
+        XCTAssertEqual(reused.status, 200)
+
+        restored.stop()
+        await restored.restoreIfEnabled()
+        XCTAssertEqual(restored.phase, .stopped)
+        XCTAssertEqual(restoredBackend.starts, 1)
+    }
+
+    func testRefreshWhileClosedRepairsUnreadableCredentialWithoutEnablingControl() async throws {
+        let (controller, fake, defaults) = try fixture()
+        defer { controller.stop(); defaults.removePersistentDomain(forName: fake.suite) }
+        await controller.start()
+        let previous = try bearer(controller)
+        controller.stop()
+
+        let file = SystemControlCredentialStore(applicationDirectory: fake.applicationDirectory).tokenURL
+        let originalPermissions = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(originalPermissions?.intValue, 0o600)
+        let unreadable = Data([1, 2, 3])
+        try unreadable.write(to: file)
+        await controller.start()
+        XCTAssertEqual(controller.phase, .failed)
+        XCTAssertTrue(controller.lastError.contains("刷新授权"))
+        XCTAssertEqual(try Data(contentsOf: file), unreadable)
+
+        try await controller.refreshAuthorization()
+        XCTAssertEqual(controller.phase, .stopped)
+        XCTAssertNil(controller.configurationJSON(port: 51373))
+        XCTAssertEqual(fake.starts, 1)
+        await controller.start()
+        XCTAssertEqual(controller.phase, .running, controller.lastError)
+        XCTAssertNotEqual(try bearer(controller), previous)
     }
 
     func testWebOriginHostPreflightAndSeparateCredentialBoundary() async throws {
@@ -156,13 +218,14 @@ final class SystemControlTests: XCTestCase {
         XCTAssertEqual(controller.phase, .stopped)
         let http8 = await controller.handleHTTP(request(token: token), port: 51373)
         XCTAssertEqual(http8.status, 401)
-        let unbundled = SystemControlController(defaults: defaults, hostBundleID: { "unbundled" }, factory: { fake })
+        let unbundled = SystemControlController(applicationDirectory: fake.applicationDirectory, defaults: defaults,
+            hostBundleID: { "unbundled" }, factory: { fake })
         await unbundled.start()
         XCTAssertEqual(unbundled.phase, .failed)
         XCTAssertTrue(unbundled.lastError.contains("签名"))
     }
 
-    func testExpiryRevokesBearerAndStopsBackend() async throws {
+    func testExpiryPausesAccessAndKeepsTheSavedBearer() async throws {
         let (controller, fake, defaults) = try fixture(ttl: 1)
         defer { controller.stop(); defaults.removePersistentDomain(forName: fake.suite) }
         await controller.start()
@@ -182,6 +245,10 @@ final class SystemControlTests: XCTestCase {
         let calls = fake.calls.count
         do { _ = try await controller.perform("list_apps"); XCTFail("Expired session admitted work") } catch { }
         XCTAssertEqual(fake.calls.count, calls)
+        await controller.restoreIfEnabled()
+        XCTAssertEqual(controller.phase, .stopped)
+        await controller.start()
+        XCTAssertEqual(try bearer(controller), token)
     }
 
     func testBusyGateAndStopDiscardInFlightResults() async throws {
@@ -252,6 +319,19 @@ final class SystemControlTests: XCTestCase {
         controller.stop()
         let (_, stopped) = try await URLSession.shared.data(for: request)
         XCTAssertEqual((stopped as? HTTPURLResponse)?.statusCode, 401)
+        await controller.start()
+        let (_, reopened) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((reopened as? HTTPURLResponse)?.statusCode, 200)
+
+        try await controller.refreshAuthorization()
+        XCTAssertEqual(controller.phase, .running, controller.lastError)
+        let (_, revoked) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((revoked as? HTTPURLResponse)?.statusCode, 401)
+        let replacement = try bearer(controller)
+        XCTAssertEqual(try SystemControlCredentialStore(applicationDirectory: fake.applicationDirectory).loadOrCreate(), replacement)
+        request.setValue("Bearer " + replacement, forHTTPHeaderField: "Authorization")
+        let (_, refreshed) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((refreshed as? HTTPURLResponse)?.statusCode, 200)
     }
 
     func testComputerToggleRequiresBothHostGrantsBeforeStartingBackend() async throws {
@@ -346,11 +426,18 @@ final class SystemControlTests: XCTestCase {
         XCTAssertThrowsError(try controller.validatedArguments("click", arguments: ["window_id": false, "delivery_mode": "foreground"]))
     }
 
-    private func fixture(ttl: TimeInterval = 1800, readHostPermissions: @escaping () -> ComputerControlPermissions = { .current() }) throws -> (SystemControlController, FakeDesktopBackend, UserDefaults) {
+    private func fixture(ttl: TimeInterval = 1800,
+                         readHostPermissions: @escaping () -> ComputerControlPermissions = { .init(accessibility: true, screenRecording: true) }) throws
+        -> (SystemControlController, FakeDesktopBackend, UserDefaults) {
         let suite = "io.yaklang.ytray.system.tests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let driver = FakeDesktopBackend(suite: suite)
-        return (SystemControlController(defaults: defaults, ttl: ttl, readHostPermissions: readHostPermissions, hostBundleID: { "io.yaklang.ytray.dev" }, factory: { driver }), driver, defaults)
+        let directory = driver.applicationDirectory
+        addTeardownBlock {
+            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        }
+        return (SystemControlController(applicationDirectory: directory, defaults: defaults, ttl: ttl,
+            readHostPermissions: readHostPermissions, hostBundleID: { "io.yaklang.ytray.dev" }, factory: { driver }), driver, defaults)
     }
 
     private func bearer(_ controller: SystemControlController) throws -> String {
@@ -382,6 +469,7 @@ private final class FakeDesktopBackend: DesktopControlBackend {
     var accessibility = true
     var result: [String: Any] = ["content": [["type": "text", "text": "ok"]]]
     let suite: String
+    var applicationDirectory: URL { FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true) }
     init(suite: String) { self.suite = suite }
     func start(hostBundleID: String) async throws { starts += 1 }
     func stop() { stops += 1 }

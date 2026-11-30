@@ -17,8 +17,7 @@ using YTray.Native;
 
 namespace YTray.Core.SystemControl
 {
-    /// <summary>The native master switch stays enabled until the user switches it off.
-    /// Driver restarts and desktop suspension do not revoke the client's configuration.</summary>
+    /// <summary>The native master switch gates access to a persistent MCP credential.</summary>
     public sealed partial class SystemControlController : INotifyPropertyChanged, IDisposable
     {
         public event PropertyChangedEventHandler? PropertyChanged;
@@ -85,11 +84,30 @@ namespace YTray.Core.SystemControl
             if (_dispatcher.CheckAccess()) PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(""));
             else _dispatcher.BeginInvoke(new Action(() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(""))));
         }
-        public Task EnableAsync() => IsEnabled ? EnsureConnectedAsync() : EnableCoreAsync(new ControlSessionOptions(), false);
-        internal Task RestoreAsync() => IsEnabled ? EnsureConnectedAsync() : EnableCoreAsync(new ControlSessionOptions(), true);
+        public Task EnableAsync() => EnableCoreAsync(new ControlSessionOptions(), replaceCredential: false);
         // Scoped options are retained for isolated integration fixtures, not exposed in the UI.
-        internal Task StartAsync(ControlSessionOptions options) { Stop(); return EnableCoreAsync(options, false); }
+        internal Task StartAsync(ControlSessionOptions options) { Stop(); return EnableCoreAsync(options, replaceCredential: true); }
         internal Task InstallAsync() => Task.CompletedTask;
+        internal async Task RefreshAuthorizationAsync()
+        {
+            await _starting.WaitAsync().ConfigureAwait(false);
+            try {
+                lock (_sync) {
+                    if (_disposed) throw new ObjectDisposedException(nameof(SystemControlController));
+                    var replacement = _access.Open(restore: false);
+                    LastError = "";
+                    if (IsEnabled) {
+                        _grant = _grant!.Copy();
+                        _token = replacement;
+                        _requests.Clear();
+                        lock (_tasks) _tasks.Clear();
+                        StopRuntime(phase: "Reconnecting");
+                    }
+                }
+            } finally { _starting.Release(); }
+            Changed();
+            await EnsureConnectedAsync().ConfigureAwait(false);
+        }
         public async Task RepairAsync()
         {
             await _starting.WaitAsync().ConfigureAwait(false);
@@ -100,16 +118,24 @@ namespace YTray.Core.SystemControl
             finally { _starting.Release(); }
             if (IsEnabled) await EnsureConnectedAsync().ConfigureAwait(false);
         }
-        private async Task EnableCoreAsync(ControlSessionOptions options, bool restore)
+        private async Task EnableCoreAsync(ControlSessionOptions options, bool replaceCredential)
         {
-            if (_disposed) throw new ObjectDisposedException(nameof(SystemControlController));
-            var grant = options.Copy(); grant.Origin = ControlJson.Origin(grant.Origin);
-            if (grant.ClientName.Trim().Length == 0 || grant.ClientName.Length > 80) throw new ControlException("InvalidGrant", "客户端名称无效");
-            if (grant.Executables.Length == 0 && !grant.AllowDesktop) throw new ControlException("InvalidGrant", "请选择允许操作的应用或主屏范围");
-            grant.Executables = grant.Executables.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            _token = _access.Open(restore); _grant = grant; IsEnabled = true;
-            lock (_sync) _tools = NativeControlSchema.Review(ReadReferenceCatalog(), grant);
-            _reconnect = new Timer(_ => { if (IsEnabled) _ = MaintainConnectionAsync(); }, null, 5000, 5000);
+            lock (_sync) {
+                if (_disposed) throw new ObjectDisposedException(nameof(SystemControlController));
+                if (!IsEnabled) {
+                    var grant = options.Copy(); grant.Origin = ControlJson.Origin(grant.Origin);
+                    if (grant.ClientName.Trim().Length == 0 || grant.ClientName.Length > 80) throw new ControlException("InvalidGrant", "客户端名称无效");
+                    if (grant.Executables.Length == 0 && !grant.AllowDesktop) throw new ControlException("InvalidGrant", "请选择允许操作的应用或主屏范围");
+                    grant.Executables = grant.Executables.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    var tools = NativeControlSchema.Review(ReadReferenceCatalog(), grant);
+                    try { _token = _access.Open(restore: !replaceCredential); }
+                    catch (Exception error) { LastError = error.Message; Changed(); throw; }
+                    _grant = grant;
+                    _tools = tools;
+                    IsEnabled = true;
+                    _reconnect = new Timer(_ => { if (IsEnabled) _ = MaintainConnectionAsync(); }, null, 5000, 5000);
+                }
+            }
             await EnsureConnectedAsync().ConfigureAwait(false);
         }
         internal static JObject CapabilityManifest(ControlSessionOptions grant)
@@ -157,36 +183,44 @@ namespace YTray.Core.SystemControl
         }
         public void Stop()
         {
-            IsEnabled = false; _token = null;
-            _reconnect?.Dispose(); _reconnect = null;
-            StopRuntime();
-            lock (_sync) { _requests.Clear(); _tools.Clear(); }
-            lock (_tasks) _tasks.Clear();
-            _grant = null;
-            try { _access.Clear(); } catch (Exception error) { LastError = error.Message; }
-            Changed();
+            lock (_sync) {
+                IsEnabled = false;
+                _token = null;
+                _grant = null;
+                _reconnect?.Dispose(); _reconnect = null;
+                _requests.Clear();
+                _tools.Clear();
+                lock (_tasks) _tasks.Clear();
+                StopRuntime();
+            }
         }
         private void StopRuntime(string reason = "", string phase = "Stopped")
         {
             lock (_sync) {
-            // Cancel before I/O; no pending action is replayed by reconnection.
-            _generation = Guid.NewGuid().ToString("N"); Phase = phase;
-            var cancellation = Interlocked.Exchange(ref _lifetime, null); cancellation?.Cancel();
-            var connection = Interlocked.Exchange(ref _connection, null); if (connection != null) { connection.OnExit = null; connection.Dispose(); }
-            lock (_sync) { _targets.Clear(); _observations.Clear(); }
-            LastError = reason; Activity = reason.Length == 0 ? "已停止接收新操作" : reason; Changed();
+                // Cancel before I/O; no pending action is replayed by reconnection.
+                _generation = Guid.NewGuid().ToString("N"); Phase = phase;
+                var cancellation = Interlocked.Exchange(ref _lifetime, null); cancellation?.Cancel();
+                var connection = Interlocked.Exchange(ref _connection, null); if (connection != null) { connection.OnExit = null; connection.Dispose(); }
+                _targets.Clear(); _observations.Clear();
+                LastError = reason; Activity = reason.Length == 0 ? "已停止接收新操作" : reason; Changed();
             }
         }
         internal bool Authorized(string? bearer, string? origin)
         {
-            var token = _token; var grant = _grant;
-            return IsEnabled && token != null && grant != null
-                && ControlJson.EqualSecret(bearer, "Bearer " + token)
-                && (origin == null ? grant.Origin.Length == 0 : grant.Origin == origin);
+            lock (_sync) {
+                return IsEnabled && _token != null && _grant != null
+                    && ControlJson.EqualSecret(bearer, "Bearer " + _token)
+                    && (origin == null ? _grant.Origin.Length == 0 : _grant.Origin == origin);
+            }
         }
         internal bool AllowedOrigin(string origin) => IsEnabled && _grant?.Origin == origin;
-        public string? ConfigurationJSON => !IsEnabled || _token == null ? null : new JObject { ["mcpServers"] = new JObject { ["ytray-system"] = new JObject {
-            ["type"] = "http", ["url"] = Endpoint, ["headers"] = new JObject { ["Authorization"] = "Bearer " + _token } } } }.ToString(Formatting.Indented);
+        public string? ConfigurationJSON
+        {
+            get {
+                lock (_sync) return !IsEnabled || _token == null ? null : new JObject { ["mcpServers"] = new JObject { ["ytray-system"] = new JObject {
+                    ["type"] = "http", ["url"] = Endpoint, ["headers"] = new JObject { ["Authorization"] = "Bearer " + _token } } } }.ToString(Formatting.Indented);
+            }
+        }
         internal JObject Status() => new JObject { ["state"] = Phase, ["session_id"] = _session, ["runtime_generation"] = _generation,
             ["enabled"] = IsEnabled, ["elevated"] = IsElevated, ["read_only"] = _grant?.ReadOnly, ["foreground_authorized"] = _grant?.AllowForeground,
             ["desktop_authorized"] = _grant?.AllowDesktop, ["client"] = _grant?.ClientName, ["backend"] = "windows-native", ["isolated"] = true };
@@ -202,10 +236,13 @@ namespace YTray.Core.SystemControl
         internal async Task<JObject> CallAsync(string name, JObject arguments, string? expectedGeneration = null, CancellationToken cancellation = default,
             ControlTraceCall? trace = null)
         {
-            var generation = expectedGeneration ?? _generation;
-            var grant = _grant;
-            if (generation != _generation) throw new ControlException("RuntimeGenerationMismatch", "连接已更新，请重新观察");
-            if (!IsEnabled || grant == null) throw new ControlException("ControlDisabled", "电脑控制已关闭，请在本机开启");
+            string generation;
+            ControlSessionOptions grant;
+            lock (_sync) {
+                generation = expectedGeneration ?? _generation;
+                if (generation != _generation) throw new ControlException("RuntimeGenerationMismatch", "连接已更新，请重新观察");
+                grant = IsEnabled && _grant != null ? _grant : throw new ControlException("ControlDisabled", "电脑控制已关闭，请在本机开启");
+            }
             var previous = _publicRequest.Value;
             _publicRequest.Value = new ControlRequestScope(grant);
             try {
@@ -393,10 +430,7 @@ namespace YTray.Core.SystemControl
                 }
                 if (timing != null) timing.Activate += timing.Clock.ElapsedMilliseconds - activateAt;
             }
-            var tryNative = action && target != null && (string?)arguments["delivery_mode"] == "foreground"
-                && compact?.Value<bool>("prefer_native_control") == true;
-            if (tryNative) arguments["delivery_mode"] = "background";
-            else if (action && target != null && (string?)arguments["delivery_mode"] == "foreground" && !(verifyCapture && target.IsOwned))
+            if (action && target != null && (string?)arguments["delivery_mode"] == "foreground" && !(verifyCapture && target.IsOwned))
                 await ActivateForInputAsync(target).ConfigureAwait(false);
             var dispatched = false;
             try {
@@ -405,18 +439,6 @@ namespace YTray.Core.SystemControl
                 dispatched = action;
                 var operationId = action || capture != WindowCaptureMode.Requested ? timing?.Operation?.Id ?? 0 : 0;
                 var result = await CallNativeAsync(name, arguments, lifetime, timeout, cancellation, operationId).ConfigureAwait(false);
-                if (tryNative && (string?)result["structuredContent"]?["error"]?["code"] == "ForegroundRequired"
-                    && (string?)result["structuredContent"]?["error"]?["execution_state"] == "NotStarted") {
-                    // The worker has confirmed that there was no usable pattern and no input was sent.
-                    dispatched = false;
-                    ControlCancellation.Check(cancellation);
-                    RequireGeneration(generation);
-                    observation!.Target!.Revalidate(true);
-                    arguments["delivery_mode"] = "foreground";
-                    await ActivateForInputAsync(target!).ConfigureAwait(false);
-                    dispatched = true;
-                    result = await CallNativeAsync(name, arguments, lifetime, timeout, cancellation, operationId).ConfigureAwait(false);
-                }
                 RequireGeneration(generation);
                 if (!action) ControlCancellation.Check(cancellation);
                 if (!action && capture != WindowCaptureMode.Requested && result["isError"]?.Value<bool>() != true)
@@ -554,10 +576,13 @@ namespace YTray.Core.SystemControl
         private static string Text(JObject result) => string.Join("\n", (result["content"] as JArray ?? new JArray()).OfType<JObject>().Select(c => (string?)c["text"]).Where(t => t != null));
         private static JToken Canonical(JToken value) => value is JObject obj ? new JObject(obj.Properties().OrderBy(p => p.Name, StringComparer.Ordinal).Select(p => new JProperty(p.Name, Canonical(p.Value)))) : value is JArray array ? new JArray(array.Select(Canonical)) : value.DeepClone();
         public void Dispose() {
-            _disposed = true; _reconnect?.Dispose(); _reconnect = null;
+            lock (_sync) {
+                if (_disposed) return;
+                _disposed = true;
+                Stop();
+            }
             _previewOverlay?.Dispose(); _previewOverlay = null;
             SystemEvents.SessionSwitch -= SessionChanged; SystemEvents.DisplaySettingsChanged -= DisplayChanged;
-            StopRuntime(); IsEnabled = false; _token = null; _grant = null;
             Trace.Dispose();
             // The saved switch and DPAPI credential survive normal application exit.
         }

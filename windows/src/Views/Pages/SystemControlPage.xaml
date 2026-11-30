@@ -76,7 +76,7 @@
                             </Border>
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Ellipse x:Name="StateDot" Width="9" Height="9" Fill="{DynamicResource TextTertiaryBrush}" Margin="0,0,9,0" VerticalAlignment="Center"/>
-                                <TextBlock x:Name="StatusText" FontSize="17" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="StatusText" FontSize="17" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                             </StackPanel>
                         </DockPanel>
 
@@ -85,6 +85,8 @@
                         <WrapPanel Margin="0,14,0,0">
                             <Button x:Name="ToggleControlButton" Content="授权开启" Click="Toggle_Click" Style="{StaticResource ControlPrimaryButton}" Margin="0,0,9,0"/>
                             <Button x:Name="CopyConfigButton" Content="复制电脑控制配置" Click="CopyConfig_Click" Style="{StaticResource OutlinedAccentButton}" Height="36" MinHeight="0" Padding="15,0" FontSize="12.5" Margin="0,0,9,0"/>
+                            <Button x:Name="RefreshAuthorizationButton" Content="刷新授权" Click="RefreshAuthorization_Click" Style="{StaticResource ControlButton}" Margin="0,0,9,0"
+                                    ToolTip="更换 MCP 凭据。刷新后需要更新已接入的客户端。"/>
                             <Button x:Name="ToolsButton" Content="查看 MCP 工具" Click="Tools_Click" Style="{StaticResource ControlButton}"/>
                         </WrapPanel>
 
@@ -207,8 +209,6 @@
                             <Border Style="{StaticResource CapabilityChip}"><TextBlock Text="Unicode 文本与快捷键" Style="{StaticResource CapabilityChipText}"/></Border>
                             <Border Style="{StaticResource CapabilityChip}"><TextBlock Text="画面复核与滚轮控制" Style="{StaticResource CapabilityChipText}"/></Border>
                         </WrapPanel>
-                        <TextBlock Text="保持总开关开启即可随时响应可信客户端；在页面、托盘小组件或右键菜单关闭后旧凭据立即失效。"
-                                   FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}" Margin="0,2,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                 </Border>
 

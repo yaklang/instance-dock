@@ -29,7 +29,7 @@ final class InstanceStore: NSObject, ObservableObject {
     @Published private(set) var isMCPAvailable = false
     @Published private(set) var mcpStatusMessage = "等待 MCP 服务启动"
 
-    lazy var systemControl = SystemControlController()
+    lazy var systemControl = SystemControlController(applicationDirectory: applicationDirectory)
 
     let applicationDirectory: URL
     var confirmLaunchWithoutPlugins: (ExtensionLaunchPrompt) -> Bool = { $0.present() }

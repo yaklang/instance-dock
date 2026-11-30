@@ -268,7 +268,7 @@ namespace YTray.Native
             return (long)(bounds.Right - bounds.Left) * (bounds.Bottom - bounds.Top);
         }
         internal static async Task<(Rectangle Requested, Rectangle Applied)> SetBoundsAsync(WindowsControlTarget target,
-            int? x, int? y, int? width, int? height, CancellationToken cancellation, Action requireActive, Action markInput)
+            int? x, int? y, int? width, int? height, bool allowRestore, CancellationToken cancellation, Action requireActive, Action markInput)
         {
             if (x == null && y == null && width == null && height == null)
                 throw new ControlException("InvalidArguments", "至少指定一项窗口位置或尺寸。");
@@ -296,11 +296,11 @@ namespace YTray.Native
                 CheckTarget();
                 var current = ReadBounds();
                 if (IsIconic(window) || IsZoomed(window)) {
+                    if (!allowRestore) throw new ControlException("ForegroundRequired", "调整最小化或最大化窗口需要显式指定 delivery_mode 为 foreground，以便还原窗口。");
                     if (x.HasValue && y.HasValue && width.HasValue && height.HasValue)
                         RequireVisibleDestination(RequestedBounds(current));
                     markInput();
-                    const int restore = 9;
-                    if (!ShowWindowAsync(window, restore)) throw new ControlException("WindowRestoreFailed", "Windows 未接受窗口还原请求。");
+                    if (!Win32.ShowWindowAsync(window, Win32.SW_RESTORE)) throw new ControlException("WindowRestoreFailed", "Windows 未接受窗口还原请求。");
                     dispatched = true;
                     var settling = Stopwatch.StartNew();
                     while (IsIconic(window) || IsZoomed(window)) {
@@ -342,40 +342,61 @@ namespace YTray.Native
             requireActive?.Invoke();
             ControlCancellation.Check(cancellation);
             target.Revalidate();
-            // Our topmost popover can cover a real target while window capture
-            // still shows the underlying app. Dismiss it before foreground work
-            // so a click cannot activate YTray instead of the requested control.
-            var application = System.Windows.Application.Current;
-            if (application != null && application.Dispatcher.Thread.IsAlive && !application.Dispatcher.HasShutdownStarted) {
-                if (application.Dispatcher.CheckAccess()) Views.WidgetView.DismissForComputerUse();
-                else await application.Dispatcher.InvokeAsync(Views.WidgetView.DismissForComputerUse, System.Windows.Threading.DispatcherPriority.Send, cancellation);
-            }
-            ControlCancellation.Check(cancellation);
             try
             {
-                if (await TryBringToForegroundAsync(target.Handle, cancellation, requireActive).ConfigureAwait(false)) return;
+                // Request focus while YTray may still own the foreground, then dismiss any
+                // topmost widget that could cover the target during subsequent input.
+                var activated = await TryBringToForegroundAsync(target.Handle, cancellation, requireActive).ConfigureAwait(false);
+                var application = System.Windows.Application.Current;
+                if (application != null && application.Dispatcher.Thread.IsAlive && !application.Dispatcher.HasShutdownStarted) {
+                    if (application.Dispatcher.CheckAccess()) Views.WidgetView.DismissForComputerUse();
+                    else await application.Dispatcher.InvokeAsync(Views.WidgetView.DismissForComputerUse, System.Windows.Threading.DispatcherPriority.Send, cancellation);
+                }
+                requireActive?.Invoke();
+                cancellation.ThrowIfCancellationRequested();
+                if (activated && IsForeground(target.Handle)) return;
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw ControlCancellation.Error("Unknown"); }
             throw new ControlException("WindowNotActive", "窗口未能切到前台，已返回当前窗口信息", "Unknown");
         }
 
-        internal static async Task<bool> TryBringToForegroundAsync(IntPtr window, CancellationToken cancellation, Action? requireActive = null)
+        internal static Task<bool> TryBringToForegroundAsync(IntPtr window, CancellationToken cancellation, Action? requireActive = null)
         {
-            requireActive?.Invoke();
-            cancellation.ThrowIfCancellationRequested();
-            if (IsIconic(window)) ShowWindowAsync(window, 9);
-            if (IsForeground(window)) return true;
-            var foregroundThread = GetWindowThreadProcessId(GetForegroundWindow(), out _);
-            var currentThread = GetCurrentThreadId();
-            var attached = foregroundThread != 0 && foregroundThread != currentThread && AttachThreadInput(currentThread, foregroundThread, true);
-            try { BringWindowToTop(window); SetForegroundWindow(window); }
-            finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
-            for (var attempt = 0; attempt < 10; attempt++) {
+            var thread = Win32.GetWindowThreadProcessId(window, out var process);
+            bool IsSameWindow() => thread != 0 && Win32.GetWindowThreadProcessId(window, out var owner) == thread && owner == process;
+
+            // Keeping the input queues independent lets Windows deliver the activation across
+            // threads asynchronously. Make the request off the UI thread, then verify focus.
+            return Task.Run(async () =>
+            {
                 requireActive?.Invoke();
-                if (IsForeground(window)) return true;
-                await Task.Delay(50, cancellation).ConfigureAwait(false);
-            }
-            return false;
+                cancellation.ThrowIfCancellationRequested();
+                if (!IsSameWindow()) return false;
+                if (IsIconic(window)) Win32.ShowWindowAsync(window, Win32.SW_RESTORE);
+                if (!IsForeground(window))
+                {
+                    var previousForeground = GetForegroundWindow();
+                    bool CanRetry() => previousForeground != IntPtr.Zero && GetForegroundWindow() == previousForeground && IsSameWindow();
+                    if (!Win32.SetForegroundWindow(window) && CanRetry())
+                    {
+                        requireActive?.Invoke();
+                        cancellation.ThrowIfCancellationRequested();
+                        // A background caller can retry after registering an empty mouse packet.
+                        if (WindowsNativeInput.TrySendEmptyMouseInput() && CanRetry())
+                            Win32.SetForegroundWindow(window);
+                    }
+                }
+
+                for (var remaining = 10; ; remaining--)
+                {
+                    requireActive?.Invoke();
+                    cancellation.ThrowIfCancellationRequested();
+                    if (!IsSameWindow()) return false;
+                    if (IsForeground(window)) return true;
+                    if (remaining == 0) return false;
+                    await Task.Delay(50, cancellation).ConfigureAwait(false);
+                }
+            }, cancellation);
         }
         internal static bool IsForeground(IntPtr window)
         {
@@ -405,12 +426,6 @@ namespace YTray.Native
         [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-        [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr window, int command);
-        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr window);
-        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
-        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint from, uint to, bool attach);
-        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
-        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
         [StructLayout(LayoutKind.Sequential)]
         private struct WindowPlacement
         {

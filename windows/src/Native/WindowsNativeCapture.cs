@@ -21,6 +21,8 @@ namespace YTray.Native
             WaitHandle? cancellation, Action<string> stage)
         {
             if (target?.IsCaptureRestricted == true) return Unavailable("目标窗口禁止截图。");
+            if (target != null && WindowsApplicationControl.IsMinimized(target.Handle))
+                return Unavailable("目标窗口已最小化，当前无法取得窗口画面。");
             var owned = target?.IsOwned == true;
             using var image = Capture(target, bounds, owned || !preferScreen, !owned, cancellation, stage, out var source);
             if (image == null) return Unavailable();

@@ -58,8 +58,8 @@ namespace YTray.Native
         private static BitmapSource? ReadIcon(WindowsControlTarget target)
         {
             try {
-                _ = SendMessageTimeout(target.Handle, Win32.WM_GETICON, new IntPtr(Win32.ICON_SMALL2), IntPtr.Zero, 3, 40, out var handle);
-                if (handle == IntPtr.Zero) handle = ClassIcon(target.Handle, -34);
+                if (!Win32.TrySendMessage(target.Handle, Win32.WM_GETICON, new IntPtr(Win32.ICON_SMALL2), IntPtr.Zero, 40, out var handle)
+                    || handle == IntPtr.Zero) handle = ClassIcon(target.Handle, -34);
                 if (handle == IntPtr.Zero) handle = ClassIcon(target.Handle, -14);
                 if (handle != IntPtr.Zero) return CopyIcon(handle);
             } catch (Exception error) when (error is ArgumentException || error is ExternalException) { }
@@ -82,7 +82,5 @@ namespace YTray.Native
         [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr window, Win32.EnumWindowsProc callback, IntPtr parameter);
         [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")] private static extern IntPtr GetClassLongPtr(IntPtr window, int index);
         [DllImport("user32.dll", EntryPoint = "GetClassLongW")] private static extern uint GetClassLong(IntPtr window, int index);
-        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")] private static extern IntPtr SendMessageTimeout(
-            IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
     }
 }

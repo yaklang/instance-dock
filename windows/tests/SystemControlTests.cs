@@ -182,8 +182,8 @@ namespace YTray.Tests
                 const string windowText = "我是 codex，正在测试 ytray computer use 🚀";
                 var posted = await Call("type_text", new JObject { ["target_ref"] = reference, ["observation_id"] = observation["structuredContent"]!["observation_id"],
                     ["text"] = windowText, ["request_id"] = Guid.NewGuid().ToString(), ["deadline"] = DateTimeOffset.UtcNow.AddSeconds(25).ToString("O") });
-                Assert.IsFalse(posted["isError"]?.Value<bool>() == true, posted.ToString());
-                await Wait(() => JObject.Parse(File.ReadAllText(stateFile)).Value<string>("windowText") == windowText);
+                Assert.AreEqual("BackgroundUnavailable", (string?)posted["structuredContent"]?["error"]?["code"], posted.ToString());
+                Assert.AreEqual("", JObject.Parse(File.ReadAllText(stateFile)).Value<string>("windowText"));
                 observation = await Observe(); structured = (JObject)observation["structuredContent"]!;
                 var scroll = ((JArray)structured["elements"]!).OfType<JObject>().First(e => (string?)e["label"] == "FixtureScroll");
                 var scrolled = await Call("scroll", new JObject { ["target_ref"] = reference, ["observation_id"] = structured["observation_id"], ["element_token"] = scroll["element_token"],

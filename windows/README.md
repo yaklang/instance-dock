@@ -52,27 +52,29 @@ YTray 通过已注册的 Native Messaging Host 与扩展连接。工具按浏览
 
 总开关保持开启，直到用户主动关闭。没有授权期限或空闲超时；开关写入设置，YTray 重启、桌面解锁和控制组件重连后自动恢复，不会重放已投递的输入。
 
-点击“复制电脑控制配置”，粘贴到支持 HTTP 和 Bearer 请求头的本机客户端。地址为 `http://127.0.0.1:51373/system/mcp`，与 `19222/mcp` 浏览器管理服务分开。配置在保持开启期间持续有效，组件崩溃、程序重启及结束一次客户端操作不会令它失效。主动关闭总开关后旧配置立即失效，下次开启生成新配置。凭据由 Windows DPAPI 加密保存，并限制当前用户访问。支持 MCP `2025-11-25` / `2025-06-18` 的 JSON POST 和通知 202，GET/SSE 未提供。
+点击“复制电脑控制配置”，粘贴到支持 HTTP 和 Bearer 请求头的本机客户端。地址为 `http://127.0.0.1:51373/system/mcp`，与 `19222/mcp` 浏览器管理服务分开。YTray 用 Windows DPAPI 加密保存当前用户的凭据。关闭总开关会暂停 MCP 接入，重新开启后可以继续使用原配置。程序重启、组件崩溃和结束一次客户端操作也会保留凭据。若要撤销旧配置，在“全部管理 → 电脑控制”点击“刷新授权”。旧凭据立即失效，已接入的客户端需要更新为新配置。支持 MCP `2025-11-25` / `2025-06-18` 的 JSON POST 和通知 202，GET/SSE 未提供。
 
 “修复控制权限”通过系统 `runas` 请求 UAC，确认后以管理员身份重启同一个 YTray，再检查和修复组件。取消 UAC 保持当前运行状态。重启保留总开关和 MCP 配置，已有浏览器进程继续运行。已在管理员模式时直接修复组件。锁屏、安全桌面、其他用户/会话及系统级窗口不接受输入。
 
-小组件的电脑控制卡片包含滑动开关、状态、“复制电脑控制配置”和“高级”。复制后原位置短暂显示“已复制”。高级打开独立的电脑控制设置窗口，并复用已经打开的窗口。底部“MCP 配置”打开服务总览。管理页提供授权开启/关闭、复制电脑控制配置、查看工具和权限修复。
+小组件的电脑控制卡片包含滑动开关、状态、“复制电脑控制配置”和“高级”。复制后原位置短暂显示“已复制”。高级打开独立的电脑控制设置窗口，并复用已经打开的窗口。底部“MCP 配置”打开服务总览。管理页提供授权开启/关闭、复制电脑控制配置、刷新授权、查看工具和权限修复。
 
 电脑控制 MCP 提供 `list_apps`、`list_windows`、`launch_app`、`open_folder`、`activate_window`、`get_window_state`、`get_desktop_state`、`click`、`type_text`、`press_key`、`scroll`、`drag`、`set_window_bounds` 和 `system_status`。通过标准 MCP 初始化和发现工具。使用控件编号或截图坐标时应同时带上该次观察的 `state_id`。
 
-`drag` 在同一个应用主窗口内按住并释放鼠标左键。先获取该窗口的截图，再传 `window_id`、`state_id`、`from_x`、`from_y`、`to_x`、`to_y`。起点和终点都使用原始截图的像素坐标。YTray 在投递前复核截图与路径，返回最新窗口状态。
+窗口观察和控件操作默认使用 `delivery_mode:"background"`。控件能力不足时返回 `BackgroundUnavailable`，前台专用操作缺少显式模式时返回 `ForegroundRequired`。只有调用传入 `delivery_mode:"foreground"` 且本机授权允许时，YTray 才能激活窗口或发送实际鼠键输入。
 
-`set_window_bounds` 通过 Windows 调整主窗口的位置或大小。传 `window_id` 和至少一项 `x`、`y`、`width`、`height`。位置使用桌面像素坐标，支持其他显示器上的负坐标。最大化或最小化的窗口会先还原，未指定的字段沿用还原后的窗口边界。回包中的 `applied_window_bounds` 是实际边界，`bounds_matched` 表示它与请求值是否一致。如果下一步需要截图坐标，可要求 `include_screenshot:true` 或重新观察窗口。
+`drag` 在显式前台模式下，于同一个应用主窗口内按住并释放鼠标左键。先获取该窗口的截图，再传 `window_id`、`state_id`、`from_x`、`from_y`、`to_x`、`to_y`。起点和终点都使用原始截图的像素坐标。YTray 在投递前复核截图与路径，返回最新窗口状态。
 
-`open_folder({"path":"C:\\Code\\golang\\ytray"})` 请 Windows 使用已注册的文件夹处理程序打开已有目录。返回 Windows 的受理状态 `accepted` 和规范化后的 `path`。路径使用运行 YTray 的 Windows 可访问的绝对文件系统路径。用 `list_windows` 确认实际打开的窗口。
+`set_window_bounds` 通过 Windows 调整主窗口的位置或大小。传 `window_id` 和至少一项 `x`、`y`、`width`、`height`。位置使用桌面像素坐标，支持其他显示器上的负坐标。还原最大化或最小化的窗口须显式选择前台。未指定的字段沿用当前或还原后的窗口边界。回包中的 `applied_window_bounds` 是实际边界，`bounds_matched` 表示它与请求值是否一致。如果下一步需要截图坐标，可要求 `include_screenshot:true` 或重新观察窗口。
 
-先用 `list_windows(app)` 查找已打开的应用，再用 `get_window_state` 从后台观察。`activate_window` 用于明确切换窗口。`launch_app` 默认复用同一应用的现有窗口，返回 `reused_window:true`，可恢复最小化窗口。需要新窗口时传 `new_window:true`。浏览器可在启动时传入 `url`，例如 `launch_app({"app":"chrome","url":"https://baidu.com"})`。
+`open_folder({"path":"C:\\Code\\golang\\ytray","delivery_mode":"foreground"})` 请 Windows 使用已注册的文件夹处理程序打开已有目录。返回 Windows 的受理状态 `accepted` 和规范化后的 `path`。路径使用运行 YTray 的 Windows 可访问的绝对文件系统路径。用 `list_windows` 确认实际打开的窗口。
+
+先用 `list_windows(app)` 查找已打开的应用，再用 `get_window_state` 从后台观察。`activate_window` 和 `launch_app` 都要求显式传入 `delivery_mode:"foreground"`。`launch_app` 默认复用同一应用的现有窗口，返回 `reused_window:true`，可恢复最小化窗口。需要新窗口时传 `new_window:true`。也可传 `url` 打开浏览器页面。
 
 `list_apps` 对可授权的应用返回 `running` 和 `window_status`。原生通知区控件与应用登记名称或可执行文件元数据唯一匹配时可返回 `in_tray`，只确认进程时返回 `running_without_window`。在允许操作主屏和前台的会话中，`launch_app` 的复用模式可调用匹配的通知区控件。读回窗口属于原进程时返回 `restored_from_tray:true` 和 `window_id`。
 
-观察和动作返回 Windows 原生控件、焦点和窗口列表。UI Automation 控件视图只提供容器或窗口标题栏时，在同一时间预算内再查原始视图。只有窗口框架时，`get_window_state` 标记 `layout_status:window_only` 并尝试直接从目标窗口取图。后台画面不可用时，有前台授权的会话可以切换窗口再取图，返回 `foreground_for_capture:true`。`include_screenshot:false` 始终仅读控件。有控件但要看自绘区域时，可以传 `include_screenshot:true`。图片坐标与同一回包的 `state_id` 一起传给 `click`。默认通过原生控件执行支持的点击和滚动，坐标和键盘输入按需切换前台。
+观察和动作返回 Windows 原生控件、焦点和窗口列表。UI Automation 控件视图只提供容器或窗口标题栏时，在同一时间预算内再查原始视图。只有窗口框架时，`get_window_state` 标记 `layout_status:window_only` 并尝试直接从目标窗口取图。后台截图失败时返回 `screenshot_error` 和可取得的控件。显式选择前台且获得授权的观察请求可切换到目标主窗口重试，返回 `foreground_for_capture:true`。`include_screenshot:false` 仅读控件。需要自绘区域的画面时，可传 `include_screenshot:true`。截图坐标与同一回包的 `state_id` 一起使用。
 
-`type_text` 可指定 `element_index` 聚焦输入框。支持组合输入的控件可用 `replace:true` 全选后替换，`submit:true` 在输入后按 Enter。前台默认使用 Unicode 键盘输入。支持 Unicode 字符消息的窗口可通过 `input_method:"window_message"` 接收 `WM_CHAR`，客户端需要分步选择、输入、核对和提交。
+默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，并追加文字。`press_key`、`replace:true`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
 
 前台操作会收起 YTray 的置顶小组件。控制进程收到目标窗口的名称或值变化事件后读回状态，也会在短时间内未收到事件时读回。窗口标题在观察后从 HWND 重新读取，避免页面跳转后仍显示旧标题。组件退出、底层连接失效和桌面重新可用时自动恢复。
 
@@ -140,7 +142,7 @@ pwsh -File windows/test-system-control.ps1 -Configuration Release -Suite AlwaysO
 windows/src/bin/Release/YTray.exe --capture-control-review windows/artifacts/control-ui-review
 ```
 
-`Desktop -Interactive` 仅对独立 WPF fixture 输入，覆盖后台控件点击、中文/emoji、滚动、同标题窗口、缩放坐标和前台回车读回。`AlwaysOn` 使用真实组件空闲 130 秒，再验证崩溃自动恢复、客户端结束操作、重启后配置不变，以及主动关闭后撤销。协议/生命周期测试覆盖乱序回复、stderr 排空、坏帧、超时、父进程强杀和 Job 子进程清理。TRX 与 UI PNG 位于忽略提交的 `windows/artifacts/`。
+`Desktop -Interactive` 仅对独立 WPF fixture 输入，覆盖后台控件点击、中文/emoji、滚动、同标题窗口、缩放坐标和前台回车读回。`AlwaysOn` 使用真实组件空闲 130 秒，再验证崩溃自动恢复、客户端结束操作及重启后沿用原配置。授权测试覆盖关闭期间拒绝连接、重新开启后复用凭据，以及刷新后拒绝旧凭据。协议/生命周期测试覆盖乱序回复、stderr 排空、坏帧、超时、父进程强杀和 Job 子进程清理。TRX 与 UI PNG 位于忽略提交的 `windows/artifacts/`。
 
 ## ★ Chrome 任务栏图标区分（AUMID）
 

@@ -379,7 +379,7 @@ namespace YTray.Core.BrowserUse
                             throw new BrowserUseException("page_not_shared", "The page is no longer shared.", session.InstanceId);
                         if (_store!.ResolveBrowserUseWindow(session.InstanceId) != window)
                             throw new BrowserUseException("window_changed", "The browser window changed during tab selection.", session.InstanceId);
-                        if (!await WindowsApplicationControl.TryBringToForegroundAsync(window, cancellation))
+                        if (!await WindowsApplicationControl.TryBringToForegroundAsync(window, cancellation).ConfigureAwait(false))
                             throw new BrowserUseException("window_not_focused", "Windows did not activate the selected browser window.", session.InstanceId);
                     }, cancellation).Unwrap().ConfigureAwait(false);
                     result = await session.CallAsync("presentation", arguments, cancellation).ConfigureAwait(false);

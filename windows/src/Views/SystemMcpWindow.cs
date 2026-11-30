@@ -23,17 +23,17 @@ namespace YTray.Views
         private static readonly Dictionary<string, (string Title, string Category, string Summary)> Descriptions =
             new Dictionary<string, (string, string, string)>
             {
-                ["launch_app"] = ("打开应用", "窗口与应用", "按应用名称或 EXE 路径启动，自动切到前台并返回最新界面快照。"),
-                ["open_folder"] = ("打开文件夹", "窗口与应用", "将绝对目录交给资源管理器打开，返回 Windows 受理状态。"),
-                ["activate_window"] = ("激活窗口", "窗口与应用", "恢复最小化窗口、切到前台并返回最新界面状态。"),
+                ["launch_app"] = ("打开应用", "窗口与应用", "显式选择前台模式后，按应用名称或 EXE 路径启动并返回最新界面。"),
+                ["open_folder"] = ("打开文件夹", "窗口与应用", "在显式前台模式下打开绝对目录，返回 Windows 受理状态。"),
+                ["activate_window"] = ("激活窗口", "窗口与应用", "显式选择前台模式后恢复并激活目标窗口。"),
                 ["list_apps"] = ("发现应用", "窗口与应用", "列出当前登录用户桌面会话中的已安装与运行中应用。"),
                 ["list_windows"] = ("发现窗口", "窗口与应用", "发现允许访问的桌面窗口，获取后续观察和操作所需的目标引用。"),
-                ["get_window_state"] = ("观察窗口", "视觉与控件", "读取指定窗口的原生 UIA 控件树、元素引用与截图。遮挡时省略截图但仍可操作原生控件。"),
+                ["get_window_state"] = ("观察窗口", "视觉与控件", "默认在后台读取控件和窗口画面。截图失败会返回原因。"),
                 ["get_desktop_state"] = ("主屏截图", "视觉与控件", "截取主显示器当前完整桌面画面。"),
-                ["click"] = ("点击元素或坐标", "交互输入", "通过控件编号或截图坐标执行左键/右键/双击，自动复核并返回新界面。"),
-                ["type_text"] = ("输入文字", "交互输入", "向指定控件写入文本，完整支持中文、符号与 Emoji，可选清空替换或回车提交。"),
-                ["press_key"] = ("发送快捷键", "交互输入", "向目标窗口发送组合键或单键（如 ctrl+l、ctrl+t、enter），自动返回新界面。"),
-                ["scroll"] = ("滚轮滚动", "交互输入", "在指定窗口内按方向与步数滚动，便于浏览长列表或文档。"),
+                ["click"] = ("点击元素或坐标", "交互输入", "默认调用控件的后台点击能力。实际鼠标点击需要显式前台模式。"),
+                ["type_text"] = ("输入文字", "交互输入", "默认向可写控件追加文字。键盘输入、替换或提交需要显式前台模式。"),
+                ["press_key"] = ("发送快捷键", "交互输入", "在显式前台模式下发送按键或组合键，返回最新界面。"),
+                ["scroll"] = ("滚动", "交互输入", "默认操作支持滚动的控件。使用鼠标滚轮需要显式前台模式。"),
                 ["check_permissions"] = ("检查控制环境", "会话与诊断", "读取当前 Windows 会话完整性级别与后端权限状态，不触发授权弹窗。"),
                 ["system_status"] = ("控制状态", "会话与诊断", "查看电脑控制总开关、网关连接状态与可用输入能力。"),
                 ["end_session"] = ("结束本次操作", "会话与诊断", "清理当前任务的观察与输入缓存；电脑控制总开关保持开启。"),
@@ -97,7 +97,7 @@ namespace YTray.Views
             ToolListTitle.Text = _controller.IsRunning ? "可用工具" : "能力预览";
             StateDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, _controller.IsRunning ? "SuccessBrush" : "TextTertiaryBrush");
             ConnectionHint.Text = _controller.IsEnabled
-                ? "客户端请求需保留配置中的 Authorization 请求头；关闭电脑控制后凭据立即失效。"
+                ? "客户端请求需保留配置中的 Authorization 请求头。重新开启后可继续使用原配置。"
                 : "在电脑控制页开启总开关后，即可复制完整 JSON 配置导入客户端。";
 
             var catalog = _controller.IsRunning ? _controller.Generation : "stopped";

@@ -52,15 +52,15 @@ namespace YTray
                 var aumid = await AumidResolver.ResolveAsync(launched.Instance.ProcessID, launched.Instance.ProfilePath, BrowserKind.Chrome);
                 Console.WriteLine($"aumid={aumid}");
 
-                var iconApplied = BrowserProcessIcon.ApplyToProcessWindow(launched.Instance.Id,
-                    launched.Instance.ProcessID, scratch, aumid, "YTray Smoke · A");
+                var iconApplied = await BrowserProcessIcon.ApplyToProcessWindowAsync(launched.Instance.Id,
+                    launched.Instance.ProcessID, scratch, aumid);
                 var hwnd = WindowEnum.FindFirstVisibleWindow(launched.Instance.ProcessID);
-                var liveIcon = hwnd == IntPtr.Zero ? IntPtr.Zero : Win32.SendMessage(hwnd,
-                    Win32.WM_GETICON, (IntPtr)Win32.ICON_BIG, IntPtr.Zero);
-                Console.WriteLine($"badged taskbar icon applied={iconApplied && liveIcon != IntPtr.Zero}");
+                var hasLiveIcon = hwnd != IntPtr.Zero && Win32.TrySendMessage(hwnd, Win32.WM_GETICON,
+                    (IntPtr)Win32.ICON_BIG, IntPtr.Zero, 250, out var liveIcon) && liveIcon != IntPtr.Zero;
+                Console.WriteLine($"badged taskbar icon applied={iconApplied && hasLiveIcon}");
 
                 var ok = title == "YTray Smoke" && size > 0 && !string.IsNullOrEmpty(aumid)
-                    && iconApplied && liveIcon != IntPtr.Zero;
+                    && iconApplied && hasLiveIcon;
                 Console.WriteLine($"browser smoke {(ok ? "passed" : "failed")}: title={title} screenshot={size} aumid={aumid}");
                 launched.Process.Kill();
                 BrowserProcessIcon.Remove(launched.Instance.Id, scratch);

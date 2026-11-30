@@ -175,14 +175,23 @@ namespace YTray.Native
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
-        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr LoadImage(IntPtr hInstance, string name, uint type,
             int desiredWidth, int desiredHeight, uint loadFlags);
 
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+        private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+            uint flags, uint timeoutMs, out IntPtr result);
+
+        internal static bool TrySendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
+            uint timeoutMs, out IntPtr result)
+        {
+            const uint block = 0x0001, abortIfHung = 0x0002, errorOnExit = 0x0020;
+            return SendMessageTimeout(window, message, wParam, lParam, block | abortIfHung | errorOnExit,
+                timeoutMs, out result) != IntPtr.Zero;
+        }
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
