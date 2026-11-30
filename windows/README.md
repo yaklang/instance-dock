@@ -12,7 +12,7 @@ Windows 原生实现（C# / WPF / .NET Framework 4.7.2），与 macOS 版本（`
 - **电脑控制 MCP**（`ytray-system`，`http://127.0.0.1:51373/system/mcp`）：观察窗口、截图、点击与输入。
 - **浏览器控制 MCP**（`ytray-browser`，`http://127.0.0.1:51374/browser/mcp`）可按实例开页，并读取和操作已接入的网页。
 
-各服务可分别启停和复制配置。“复制两个 MCP 配置”合并管理和电脑控制的连接配置。浏览器控制使用独立配置。
+各服务可分别启停和复制配置。页面右上角的复制按钮显示运行中的服务数量，一次复制这些服务的连接配置。
 
 [Windows 统一浏览器与系统控制实施任务书](docs/system-control-implementation-plan.md) 保留早期设计记录；当前实现已改用 Windows 原生 API，不再依赖 Cua Driver，实际架构和验收方式以本文为准。
 

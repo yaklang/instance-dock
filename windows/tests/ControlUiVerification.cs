@@ -23,10 +23,23 @@ namespace YTray.Tests
             var mcp = new SystemMcpWindow(store.SystemControl) { Owner = host, Width = 680, Height = 480 }; mcp.Show();
             try {
                 var overview = new McpPage(store);
-                host.Content = overview; host.UpdateLayout();
+                host.Content = overview;
+                host.Dispatcher.Invoke(() => host.UpdateLayout(), DispatcherPriority.ApplicationIdle);
                 Assert.IsTrue(overview.CopyConfigButton.IsEnabled);
                 Assert.IsFalse(overview.CopyComputerButton.IsEnabled);
-                Assert.IsFalse(overview.CopyBothButton.IsEnabled);
+                Assert.IsFalse(overview.CopyCombinedButton.IsEnabled);
+                Assert.AreEqual("复制 MCP 配置", overview.CopyCombinedLabel.Text);
+
+                var stoppedStatus = store.McpStatusMessage;
+                try
+                {
+                    store.SetMcpStatus(true, "YTray MCP fixture");
+                    Assert.AreEqual("1 / 3 项服务运行中", overview.ActiveSummaryText.Text);
+                    Assert.AreEqual("复制 1 个 MCP 配置", overview.CopyCombinedLabel.Text);
+                    Assert.IsTrue(overview.CopyCombinedButton.IsEnabled);
+                }
+                finally { store.SetMcpStatus(false, stoppedStatus); }
+
                 overview.ComputerToggle.IsChecked = true;
                 Assert.IsFalse(store.SystemControl.IsEnabled, "Displaying the MCP page must not authorize computer control");
                 host.Content = page; host.UpdateLayout();
