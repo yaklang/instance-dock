@@ -336,23 +336,31 @@ private struct AppUpdatePopover: View {
                             Text(extensionTitle).font(.system(size: 12.5, weight: .semibold))
                             if store.isExtensionUpdateAvailable { updateBadge }
                         }
-                        Text(store.managedExtension.map { "当前版本：v\($0.version)" } ?? "当前未安装")
+                        Text(installedExtensionVersion.map { "当前版本：v\($0)" } ?? "当前未安装")
                             .font(.system(size: 10.5)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button(extensionActionTitle) { Task { await runExtensionAction() } }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(Brand.orange)
-                        .disabled(!extensionActionEnabled)
+                    if showsBundledExtension && !canInstallBundledExtension && !store.isInstallingExtension {
+                        Text("内置").font(.system(size: 12, weight: .semibold)).foregroundStyle(Brand.orange)
+                    } else {
+                        Button(extensionActionTitle) { Task { await runExtensionAction() } }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(Brand.orange)
+                            .disabled(!extensionActionEnabled)
+                    }
                 }
                 .padding(.horizontal, 10).frame(height: 58)
                 .background(Brand.orange.opacity(0.12))
 
-                Text(extensionNotes)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 64, alignment: .topLeading)
-                    .padding(10)
+                ScrollView {
+                    Text(extensionNotes)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(minHeight: 72, maxHeight: 150)
 
                 Divider().padding(.horizontal, 10)
                 HStack(spacing: 8) {
@@ -385,43 +393,56 @@ private struct AppUpdatePopover: View {
         return updater.isBusy ? "正在获取版本说明…" : "检查更新后可查看当前版本说明。"
     }
 
-    private var latestExtension: ExtensionReleaseVersion? {
-        store.extensionManifest?.versions.first { ExtensionInstaller.enterpriseArtifact(of: $0) != nil }
+    private var bundledExtension: ExtensionInstaller.BundledExtensionDescriptor? { ExtensionInstaller.bundledExtension }
+    private var installedExtensionVersion: String? { store.managedExtension?.version }
+
+    private var canInstallBundledExtension: Bool {
+        ExtensionInstaller.shouldInstallBundledVersion(bundledExtension?.version, installedVersion: installedExtensionVersion)
     }
 
-    private var bundledExtensionVersion: String? { ExtensionInstaller.bundledVersion() }
+    private var extensionVersion: String? {
+        store.availableExtensionUpdate?.version ?? (canInstallBundledExtension ? bundledExtension?.version : installedExtensionVersion)
+    }
+
+    private var showsBundledExtension: Bool {
+        guard let bundledExtension else { return false }
+        return extensionVersion == bundledExtension.version
+    }
 
     private var extensionTitle: String {
-        let version = latestExtension?.version ?? bundledExtensionVersion ?? store.managedExtension?.version
-        return version.map { "Yakit Browser Agent v\($0)" } ?? "Yakit Browser Agent"
+        extensionVersion.map { "Yakit Browser Agent v\($0)" } ?? "Yakit Browser Agent"
     }
 
     private var extensionActionTitle: String {
         if store.isInstallingExtension { return "更新中…" }
-        if store.extensionManifest == nil, store.managedExtension != nil { return "检查更新" }
-        if store.managedExtension == nil { return latestExtension != nil ? "立即下载" : "安装内置版" }
-        return store.isExtensionUpdateAvailable ? "立即更新" : "已是最新"
+        if store.isExtensionUpdateAvailable { return installedExtensionVersion == nil ? "立即下载" : "立即更新" }
+        if canInstallBundledExtension { return "安装内置版" }
+        if store.extensionManifest == nil { return "检查更新" }
+        return installedExtensionVersion == nil ? "暂无可用版本" : "已是最新"
     }
 
     private var extensionActionEnabled: Bool {
-        !store.isInstallingExtension && (store.extensionManifest == nil
-            || store.managedExtension == nil && bundledExtensionVersion != nil
+        !store.isInstallingExtension && (store.extensionManifest == nil || canInstallBundledExtension
             || store.isExtensionUpdateAvailable)
     }
 
     private var extensionNotes: String {
-        if let latestExtension {
-            let notes = (latestExtension.notes ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            if !notes.isEmpty {
-                return notes.enumerated().map { "\($0.offset + 1). \($0.element.trimmingCharacters(in: .whitespacesAndNewlines))" }
-                    .joined(separator: "\n")
-            }
-            let commit = latestExtension.commit.isEmpty ? "-" : String(latestExtension.commit.prefix(10))
-            return "发布时间：\(latestExtension.publishedAt)\n构建：\(commit)"
+        let version = extensionVersion
+        let release = store.availableExtensionUpdate ?? store.extensionManifest?.versions.first { $0.version == version }
+        let notes = ((showsBundledExtension ? bundledExtension?.notes : nil) ?? release?.notes ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !notes.isEmpty {
+            return notes.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
         }
-        if let bundledExtensionVersion {
-            return "当前安装包内置 Yakit Browser Agent v\(bundledExtensionVersion)。"
+        if showsBundledExtension, let version {
+            return "当前安装包内置 Yakit Browser Agent v\(version)。"
         }
+        if let release {
+            let commit = release.commit.isEmpty ? "-" : String(release.commit.prefix(10))
+            return "发布时间：\(release.publishedAt)\n构建：\(commit)"
+        }
+        if installedExtensionVersion != nil { return "当前版本暂无更新说明。" }
         return store.extensionManifest == nil
             ? "打开更新通知后会同时检查浏览器插件版本。"
             : "当前更新清单中没有可用的企业版扩展包。"
@@ -429,13 +450,15 @@ private struct AppUpdatePopover: View {
 
     private var extensionStatus: String {
         if !store.extensionStatusMessage.isEmpty { return store.extensionStatusMessage }
+        if showsBundledExtension { return "随 YTray 安装包提供" }
         return store.extensionManifest.map { "更新清单：\($0.updatedAt)" } ?? "尚未检查更新"
     }
 
     private func runExtensionAction() async {
-        if store.extensionManifest == nil {
+        guard !store.isInstallingExtension else { return }
+        if store.extensionManifest == nil, !canInstallBundledExtension {
             await store.refreshExtensionManifest()
-            if store.managedExtension != nil, !store.isExtensionUpdateAvailable { return }
+            guard store.isExtensionUpdateAvailable else { return }
         }
         await store.installExtension()
     }

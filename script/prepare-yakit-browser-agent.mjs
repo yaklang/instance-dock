@@ -64,9 +64,15 @@ try {
     throw new Error('Bundled extension size or SHA-256 does not match its descriptor');
   }
 
+  const notesByVersion = await readJson(join(extension, 'release-notes.json'));
+  const notes = notesByVersion[version]?.map((note) => String(note).trim()).filter(Boolean);
+  if (!Array.isArray(notes) || notes.length === 0) {
+    throw new Error(`release-notes.json must contain at least one note for version ${version}`);
+  }
+
   await mkdir(output, { recursive: true });
   await writeFile(join(output, archiveName), archive);
-  await writeFile(join(output, descriptorName), `${JSON.stringify(descriptor, null, 2)}\n`);
+  await writeFile(join(output, descriptorName), `${JSON.stringify({ ...descriptor, notes }, null, 2)}\n`);
   console.log(`Prepared Yakit Browser Agent ${version} (${archive.length} bytes) in ${output}`);
 } finally {
   if (scratch) await rm(scratch, { recursive: true, force: true });

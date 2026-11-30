@@ -322,10 +322,15 @@
                                                 </StackPanel>
                                                 <Button x:Name="ExtensionActionButton" Grid.Column="2" Content="检查更新" Click="ExtensionAction_Click"
                                                         Style="{StaticResource YTrayGhostButton}" Foreground="{DynamicResource BrandOrangeBrush}" FontWeight="SemiBold" Height="30" Padding="10,0"/>
+                                                <TextBlock x:Name="ExtensionBundledLabel" Grid.Column="2" Text="内置" Visibility="Collapsed"
+                                                           Margin="10,0" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource BrandOrangeBrush}"/>
                                             </Grid>
                                         </Border>
-                                        <TextBlock x:Name="ExtensionPopupNotes" Grid.Row="1" MinHeight="60" Margin="12,10" FontSize="11.5" LineHeight="19"
-                                                   Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+                                        <TextBox x:Name="ExtensionPopupNotes" Grid.Row="1" MaxHeight="150" MinHeight="60" Margin="12,10"
+                                                 IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                                 BorderThickness="0" Padding="0" Background="Transparent" FontSize="11.5" TextBlock.LineHeight="19"
+                                                 Foreground="{DynamicResource TextSecondaryBrush}"/>
                                         <Border Grid.Row="2" Margin="12,0" BorderBrush="{DynamicResource HairlineBrush}" BorderThickness="0,1,0,0">
                                             <Grid>
                                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

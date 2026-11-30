@@ -275,14 +275,17 @@ final class InstanceStore: NSObject, ObservableObject {
         }
     }
 
-    var isExtensionUpdateAvailable: Bool {
-        guard let manifest = extensionManifest else { return false }
-        let latest = manifest.versions.first { ExtensionInstaller.enterpriseArtifact(of: $0) != nil }
-            ?? ExtensionReleaseVersion(version: manifest.latest, notes: nil, publishedAt: "", commit: "", artifacts: [])
-        guard ExtensionInstaller.enterpriseArtifact(of: latest) != nil else { return false }
-        guard let installed = managedExtension else { return true }
-        return ExtensionInstaller.compareVersions(latest.version, installed.version) == .orderedDescending
+    var availableExtensionUpdate: ExtensionReleaseVersion? {
+        let installedVersion = managedExtension?.version
+        let bundledVersion = ExtensionInstaller.bundledExtension?.version
+        return extensionManifest?.versions.first { release in
+            ExtensionInstaller.enterpriseArtifact(of: release) != nil
+                && ExtensionInstaller.compareVersions(release.version, installedVersion) == .orderedDescending
+                && ExtensionInstaller.compareVersions(release.version, bundledVersion) == .orderedDescending
+        }
     }
+
+    var isExtensionUpdateAvailable: Bool { availableExtensionUpdate != nil }
 
     func refreshExtensionManifest(fetch: () async throws -> ExtensionManifest = ExtensionInstaller.fetchManifest) async {
         extensionStatusMessage = "正在获取插件版本…"
@@ -303,8 +306,7 @@ final class InstanceStore: NSObject, ObservableObject {
 
     func installExtension(version: ExtensionReleaseVersion? = nil) async {
         guard !isInstallingExtension else { return }
-        guard let target = version
-            ?? extensionManifest?.versions.first(where: { ExtensionInstaller.enterpriseArtifact(of: $0) != nil }) else {
+        guard let target = version ?? availableExtensionUpdate else {
             if installBundledExtensionIfNeeded(force: true) { return }
             report(YTrayError.extensionInstallFailed("没有可安装的插件版本，请先刷新插件清单"))
             return

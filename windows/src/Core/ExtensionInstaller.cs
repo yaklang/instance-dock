@@ -35,12 +35,15 @@ namespace YTray.Core
         // (no Accept-Encoding handling by default), so decode gzip/deflate explicitly.
         private static readonly HttpClient Http = CreateHttpClient();
 
-        private sealed class BundledExtensionDescriptor
+        internal static BundledExtensionDescriptor? BundledExtension { get; } = ReadBundledDescriptor();
+
+        internal sealed class BundledExtensionDescriptor
         {
             public string Version { get; set; } = "";
             public string Sha256 { get; set; } = "";
             public long Size { get; set; }
             public string Variant { get; set; } = "";
+            public List<string>? Notes { get; set; }
         }
 
         private static HttpClient CreateHttpClient()
@@ -96,15 +99,18 @@ namespace YTray.Core
 
         public static bool TryGetBundledVersion(out string version)
         {
-            version = "";
+            version = BundledExtension?.Version ?? "";
+            return version.Length > 0;
+        }
+
+        private static BundledExtensionDescriptor? ReadBundledDescriptor()
+        {
             try
             {
-                var package = ReadBundledPackage(includeArchive: false);
-                if (package.Descriptor == null) return false;
-                version = package.Descriptor.Version;
-                return !string.IsNullOrWhiteSpace(version);
+                var (descriptor, _) = ReadBundledPackage(includeArchive: false);
+                return string.IsNullOrWhiteSpace(descriptor?.Version) ? null : descriptor;
             }
-            catch { return false; }
+            catch { return null; }
         }
 
         /// <summary>
@@ -183,11 +189,10 @@ namespace YTray.Core
             using (var stream = assembly.GetManifestResourceStream(descriptorName))
             using (var reader = stream == null ? null : new StreamReader(stream, Encoding.UTF8, true))
                 descriptor = reader == null ? null : JsonConvert.DeserializeObject<BundledExtensionDescriptor>(reader.ReadToEnd());
-            if (!includeArchive || descriptor == null) return (descriptor, null);
-
             var archiveName = names.FirstOrDefault(name =>
                 name.EndsWith("BundledExtension.yakit-browser-agent.zip", StringComparison.OrdinalIgnoreCase));
-            if (archiveName == null) return (descriptor, null);
+            if (archiveName == null || descriptor == null) return (null, null);
+            if (!includeArchive) return (descriptor, null);
             using (var stream = assembly.GetManifestResourceStream(archiveName))
             using (var memory = new MemoryStream())
             {
