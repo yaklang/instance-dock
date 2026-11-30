@@ -111,7 +111,8 @@ namespace YTray.Views
         {
             if (VersionButton == null) return;
             var appAvailable = _updater.IsUpdateAvailable;
-            var extensionAvailable = _store.IsExtensionUpdateAvailable;
+            var extensionUpdate = _store.AvailableExtensionUpdate;
+            var extensionAvailable = extensionUpdate != null;
             var available = appAvailable || extensionAvailable;
             var version = appAvailable ? _updater.AvailableVersion! : _updater.CurrentVersion;
             VersionButtonText.Text = "v" + version;
@@ -143,52 +144,59 @@ namespace YTray.Views
             UpdateAutoCheck.IsChecked = _store.Settings.CheckForAppUpdates;
 
             var installed = _store.ManagedExtension;
-            var latest = _store.ExtensionManifest?.Versions.FirstOrDefault(candidate =>
-                ExtensionInstaller.EnterpriseArtifact(candidate) != null);
-            var hasBundled = ExtensionInstaller.TryGetBundledVersion(out var bundledVersion);
-            var targetVersion = latest?.Version ?? (hasBundled ? bundledVersion : installed?.Version ?? "");
+            var bundled = ExtensionInstaller.BundledExtension;
+            var canInstallBundled = ExtensionInstaller.ShouldInstallBundledVersion(bundled?.Version, installed?.Version);
+            var targetVersion = extensionUpdate?.Version ?? (canInstallBundled ? bundled?.Version : installed?.Version);
+            var showsBundled = bundled != null && targetVersion == bundled.Version;
             ExtensionPopupTitle.Text = string.IsNullOrWhiteSpace(targetVersion)
                 ? "Yakit Browser Agent"
                 : "Yakit Browser Agent v" + targetVersion;
             ExtensionPopupBadge.Visibility = extensionAvailable ? Visibility.Visible : Visibility.Collapsed;
             ExtensionPopupVersion.Text = installed == null
                 ? "当前未安装"
-                : "当前版本: v" + installed.Version;
+                : "当前版本：v" + installed.Version;
 
-            if (latest != null)
+            var release = extensionUpdate ?? _store.ExtensionManifest?.Versions.FirstOrDefault(candidate =>
+                candidate.Version == targetVersion);
+            var notes = (showsBundled ? bundled?.Notes : null) ?? release?.Notes;
+            var numberedNotes = string.Join("\n", (notes ?? Enumerable.Empty<string>())
+                .Where(note => !string.IsNullOrWhiteSpace(note))
+                .Select((note, index) => $"{index + 1}. {note.Trim()}"));
+            if (numberedNotes.Length > 0)
+                ExtensionPopupNotes.Text = numberedNotes;
+            else if (showsBundled)
+                ExtensionPopupNotes.Text = $"当前安装包内置 Yakit Browser Agent v{targetVersion}。";
+            else if (release != null)
             {
-                var notes = (latest.Notes ?? new List<string>())
-                    .Where(note => !string.IsNullOrWhiteSpace(note)).ToList();
-                if (notes.Count > 0)
-                    ExtensionPopupNotes.Text = string.Join("\n", notes.Select((note, index) => $"{index + 1}. {note.Trim()}"));
-                else
-                {
-                    var published = DateTime.TryParse(latest.PublishedAt, out var date)
-                        ? date.ToLocalTime().ToString("yyyy/M/d HH:mm") : latest.PublishedAt;
-                    var commit = string.IsNullOrWhiteSpace(latest.Commit) ? "-"
-                        : latest.Commit.Substring(0, Math.Min(10, latest.Commit.Length));
-                    ExtensionPopupNotes.Text = $"发布时间：{published}\n构建：{commit}";
-                }
+                var published = DateTime.TryParse(release.PublishedAt, out var date)
+                    ? date.ToLocalTime().ToString("yyyy/M/d HH:mm") : release.PublishedAt;
+                var commit = string.IsNullOrWhiteSpace(release.Commit) ? "-"
+                    : release.Commit.Substring(0, Math.Min(10, release.Commit.Length));
+                ExtensionPopupNotes.Text = $"发布时间：{published}\n构建：{commit}";
             }
-            else if (hasBundled)
-                ExtensionPopupNotes.Text = $"当前安装包内置 Yakit Browser Agent v{bundledVersion}。";
+            else if (installed != null)
+                ExtensionPopupNotes.Text = "当前版本暂无更新说明。";
             else
                 ExtensionPopupNotes.Text = _store.ExtensionManifest == null
                     ? "打开更新通知后会同时检查浏览器插件版本。"
                     : "当前更新清单中没有可用的企业版扩展包。";
 
             var extensionBusy = _store.IsInstallingExtension;
+            var showBundledStatus = showsBundled && !canInstallBundled && !extensionBusy;
+            var canCheckExtension = _store.ExtensionManifest == null;
+            ExtensionBundledLabel.Visibility = showBundledStatus ? Visibility.Visible : Visibility.Collapsed;
+            ExtensionActionButton.Visibility = showBundledStatus ? Visibility.Collapsed : Visibility.Visible;
             if (extensionBusy) ExtensionActionButton.Content = $"更新中 {_store.ExtensionInstallPercent}%";
-            else if (_store.ExtensionManifest == null && installed != null) ExtensionActionButton.Content = "检查更新";
-            else if (installed == null) ExtensionActionButton.Content = latest != null ? "立即下载" : "安装内置版";
-            else if (extensionAvailable) ExtensionActionButton.Content = "立即更新";
-            else ExtensionActionButton.Content = "已是最新";
-            ExtensionActionButton.IsEnabled = !extensionBusy && (
-                _store.ExtensionManifest == null || installed == null && hasBundled || extensionAvailable);
+            else if (extensionAvailable) ExtensionActionButton.Content = installed == null ? "立即下载" : "立即更新";
+            else if (canInstallBundled) ExtensionActionButton.Content = "安装内置版";
+            else if (canCheckExtension) ExtensionActionButton.Content = "检查更新";
+            else ExtensionActionButton.Content = installed == null ? "暂无可用版本" : "已是最新";
+            ExtensionActionButton.IsEnabled = !extensionBusy && (canCheckExtension || canInstallBundled || extensionAvailable);
             ExtensionPopupProgress.Visibility = extensionBusy ? Visibility.Visible : Visibility.Collapsed;
             ExtensionPopupProgress.Value = _store.ExtensionInstallPercent;
             ExtensionPopupStatus.Text = !string.IsNullOrWhiteSpace(_store.ExtensionStatusMessage)
                 ? _store.ExtensionStatusMessage
+                : showsBundled ? "随 YTray 安装包提供"
                 : _store.ExtensionManifest == null ? "尚未检查更新"
                 : "更新清单：" + _store.ExtensionManifest.UpdatedAt;
         }
@@ -292,10 +300,11 @@ namespace YTray.Views
         private async void ExtensionAction_Click(object sender, RoutedEventArgs e)
         {
             if (_store.IsInstallingExtension) return;
-            if (_store.ExtensionManifest == null)
+            if (_store.ExtensionManifest == null && !ExtensionInstaller.ShouldInstallBundledVersion(
+                    ExtensionInstaller.BundledExtension?.Version, _store.ManagedExtension?.Version))
             {
                 await _store.RefreshExtensionManifestAsync();
-                if (_store.ManagedExtension != null && !_store.IsExtensionUpdateAvailable) return;
+                if (!_store.IsExtensionUpdateAvailable) return;
             }
             await _store.InstallExtensionAsync();
         }

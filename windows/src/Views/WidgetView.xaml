@@ -81,7 +81,7 @@
                             <TextBlock x:Name="ComputerStatusText" FontSize="10.5" FontWeight="Normal" Foreground="{DynamicResource WidgetTextSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
                         <StackPanel Grid.Row="2" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button x:Name="ComputerMcpButton" Click="ComputerMcp_Click" Style="{StaticResource WidgetControlLink}" AutomationProperties.Name="复制电脑控制配置" ToolTip="仅复制电脑控制 MCP；两个服务的配置请打开下方 MCP">
+                            <Button x:Name="ComputerMcpButton" Click="ComputerMcp_Click" Style="{StaticResource WidgetControlLink}" AutomationProperties.Name="复制电脑控制配置" ToolTip="复制电脑控制配置。组合配置可在下方 MCP 页面复制。">
                                 <TextBlock x:Name="ComputerCopyLabel" Text="复制电脑控制配置" FontWeight="Medium" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" FontSize="10.5"/>
                             </Button>
                             <Border Width="1" Height="10" Background="{DynamicResource WidgetBorderBrush}" Margin="7,0"/>

@@ -37,7 +37,7 @@ namespace YTray.Views.Pages
         {
             _refreshing = true;
             var ytrayOn = _store.IsMcpAvailable;
-            var computerOn = _store.SystemControl.IsEnabled;
+            var computerOn = _store.SystemControl.ConfigurationJSON != null;
             var browserOn = _store.BrowserUseConfiguration != null;
             ServiceToggle.IsChecked = ytrayOn;
             AutoStartToggle.IsChecked = _store.IsMcpAutoStartEnabled;
@@ -55,8 +55,10 @@ namespace YTray.Views.Pages
 
             ServiceStatusDetail.Text = ytrayOn ? "已就绪 · " + _store.McpStatusMessage : _store.McpStatusMessage;
             ComputerStatusText.Text = _store.SystemControl.StatusText + (computerOn ? " · 保持开启即可随时响应" : " · 开启后可复制带凭据的连接配置");
-            CopyComputerButton.IsEnabled = CopyBothButton.IsEnabled = _store.SystemControl.ConfigurationJSON != null;
+            CopyComputerButton.IsEnabled = computerOn;
             CopyBrowserButton.IsEnabled = browserOn;
+            CopyCombinedButton.IsEnabled = activeCount > 0;
+            CopyCombinedLabel.Text = activeCount > 0 ? $"复制 {activeCount} 个 MCP 配置" : "复制 MCP 配置";
             BrowserStatusText.Text = browserOn
                 ? "已开启 · YTray 托管浏览器实例自动接入"
                 : "首次开启后复制配置，后续随 YTray 自动启动";
@@ -113,8 +115,18 @@ namespace YTray.Views.Pages
             finally { Refresh(); }
         }
 
-        private async void CopyBoth_Click(object sender, RoutedEventArgs e) =>
-            await CopyAsync(() => McpConfiguration.Both(_store.SystemControl.ConfigurationJSON), "✓ 已复制组合配置，粘贴一次即可接入两个服务");
+        private async void CopyCombined_Click(object sender, RoutedEventArgs e)
+        {
+            var count = 0;
+            if (await McpClipboard.TryCopyAsync(this, () =>
+            {
+                var export = McpConfiguration.Combine(_store.IsMcpAvailable,
+                    _store.SystemControl.ConfigurationJSON, _store.BrowserUseConfiguration);
+                count = export.Count;
+                return export.Configuration;
+            }) is bool copied)
+                ShowFeedback(copied ? $"✓ 已复制 {count} 个 MCP 配置" : McpClipboard.FailureMessage);
+        }
 
         private void ComputerTools_Click(object sender, RoutedEventArgs e) =>
             new SystemMcpWindow(_store.SystemControl) { Owner = Window.GetWindow(this) }.Show();

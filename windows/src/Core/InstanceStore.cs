@@ -1607,28 +1607,25 @@ namespace YTray.Core
             OnPropertyChanged(string.Empty);
         }
 
-        /// <summary>
-        /// True when the remote latest enterprise artifact is newer than the installed
-        /// managed extension. Unknown remote manifest or first install counts as available.
-        /// </summary>
-        public bool IsExtensionUpdateAvailable
+        internal ExtensionReleaseVersion? AvailableExtensionUpdate
         {
             get
             {
-                if (ExtensionManifest == null) return false;
-                var latest = ExtensionManifest.Versions.FirstOrDefault()
-                    ?? new ExtensionReleaseVersion { Version = ExtensionManifest.Latest };
-                if (ExtensionInstaller.EnterpriseArtifact(latest) == null) return false;
-                var installed = ManagedExtension;
-                if (installed == null) return true;
-                return ExtensionInstaller.CompareVersions(latest.Version, installed.Version) > 0;
+                var installedVersion = ManagedExtension?.Version;
+                var bundledVersion = ExtensionInstaller.BundledExtension?.Version;
+                return ExtensionManifest?.Versions.FirstOrDefault(release =>
+                    ExtensionInstaller.EnterpriseArtifact(release) != null
+                    && ExtensionInstaller.CompareVersions(release.Version, installedVersion) > 0
+                    && ExtensionInstaller.CompareVersions(release.Version, bundledVersion) > 0);
             }
         }
+
+        public bool IsExtensionUpdateAvailable => AvailableExtensionUpdate != null;
 
         public async Task InstallExtensionAsync(ExtensionReleaseVersion? version = null)
         {
             if (IsInstallingExtension) return;
-            var target = version ?? ExtensionManifest?.Versions.FirstOrDefault();
+            var target = version ?? AvailableExtensionUpdate;
             if (target == null)
             {
                 if (InstallBundledExtensionIfNeeded(force: true))

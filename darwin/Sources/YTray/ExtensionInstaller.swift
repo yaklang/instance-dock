@@ -10,11 +10,14 @@ enum ExtensionInstaller {
 
     static let manifestURL = URL(string: "https://aliyun-oss.yaklang.com/chrome-extension/manifest.json")!
 
-    private struct BundledExtensionDescriptor: Decodable {
+    static let bundledExtension = (try? bundledPackage(resourcesURL: Bundle.main.resourceURL))?.descriptor
+
+    struct BundledExtensionDescriptor: Decodable {
         let version: String
         let sha256: String
         let size: Int64
         let variant: String
+        let notes: [String]?
     }
 
     static func pluginsRoot(applicationDirectory: URL) -> URL {
@@ -73,8 +76,8 @@ enum ExtensionInstaller {
     }
 
     static func bundledVersion(resourcesURL: URL? = Bundle.main.resourceURL) -> String? {
-        guard let package = try? bundledPackage(resourcesURL: resourcesURL) else { return nil }
-        return package.descriptor.version
+        if resourcesURL == Bundle.main.resourceURL { return bundledExtension?.version }
+        return (try? bundledPackage(resourcesURL: resourcesURL))?.descriptor.version
     }
 
     /// Installs the archive placed in YTray.app by the packaging workflow. The pinned archive

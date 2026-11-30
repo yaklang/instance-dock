@@ -99,12 +99,13 @@
                             CornerRadius="8" Background="{DynamicResource BrandPaleBrush}" BorderBrush="{DynamicResource BrandOrangeBrush}" BorderThickness="1">
                         <TextBlock x:Name="CopyFeedback" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource BrandOrangeBrush}" MaxWidth="260" TextTrimming="CharacterEllipsis"/>
                     </Border>
-                    <Button x:Name="CopyBothButton" Click="CopyBoth_Click" Style="{StaticResource OutlinedAccentButton}" Height="38" MinHeight="0" Padding="16,0">
+                    <Button x:Name="CopyCombinedButton" Click="CopyCombined_Click" Style="{StaticResource OutlinedAccentButton}" Height="38" MinHeight="0" Padding="16,0"
+                            AutomationProperties.Name="{Binding Text, ElementName=CopyCombinedLabel}">
                         <StackPanel Orientation="Horizontal">
                             <Viewbox Width="13" Height="13" Margin="0,0,7,0" VerticalAlignment="Center">
                                 <Path Data="M 5 2 L 13 2 L 13 10 L 5 10 Z M 3 6 L 3 14 L 11 14" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.5" Fill="Transparent" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                             </Viewbox>
-                            <TextBlock Text="复制两个 MCP 配置"/>
+                            <TextBlock x:Name="CopyCombinedLabel" Text="复制 MCP 配置"/>
                         </StackPanel>
                     </Button>
                 </StackPanel>
