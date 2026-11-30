@@ -152,7 +152,7 @@
             </Border>
         </Grid>
 
-        <TextBlock x:Name="FooterHint" Grid.Row="3" Text="安全提示：连接配置内含本机会话访问凭据，请仅导入可信 MCP 客户端；关闭电脑控制总开关后旧凭据立即失效。"
+        <TextBlock x:Name="FooterHint" Grid.Row="3" Text="连接配置含本机访问凭据，请仅导入可信的 MCP 客户端。刷新授权后需要更新客户端配置。"
                    FontSize="11.5" Foreground="{DynamicResource TextTertiaryBrush}" TextWrapping="Wrap" Margin="2,12,2,0"/>
     </Grid>
 </Window>

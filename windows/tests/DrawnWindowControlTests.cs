@@ -57,7 +57,11 @@ namespace YTray.Tests
                     return (JObject)message["result"]!;
                 }
 
-                var blockerActive = await Call("activate_window", new JObject { ["window_id"] = coveringWindow.ToInt64() });
+                var beforeActivation = GetForegroundWindow();
+                var activationDenied = await Call("activate_window", new JObject { ["window_id"] = coveringWindow.ToInt64() });
+                Assert.AreEqual("ForegroundRequired", (string?)activationDenied["structuredContent"]?["error"]?["code"]);
+                Assert.AreEqual(beforeActivation, GetForegroundWindow());
+                var blockerActive = await Call("activate_window", new JObject { ["window_id"] = coveringWindow.ToInt64(), ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(blockerActive.Value<bool>("isError"), blockerActive.ToString());
                 Assert.AreEqual(coveringWindow, GetForegroundWindow());
                 var discovered = await Call("list_windows", new JObject { ["app"] = "YTray Drawn Fixture" });
@@ -84,7 +88,7 @@ namespace YTray.Tests
                 var point = FindColor(image, Color.FromArgb(44, 109, 174));
                 await Task.Delay(TimeSpan.FromSeconds(11));
                 var clicked = await Call("click", new JObject { ["window_id"] = window, ["state_id"] = state["state_id"],
-                    ["x"] = point.X, ["y"] = point.Y, ["include_screenshot"] = true });
+                    ["x"] = point.X, ["y"] = point.Y, ["include_screenshot"] = true, ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(clicked.Value<bool>("isError"), (string?)clicked["content"]?[0]?["text"]);
                 Assert.AreEqual("matched", (string?)clicked["structuredContent"]?["visual_verification"]);
                 Assert.IsTrue(((JArray)clicked["structuredContent"]!["operation"]!["steps"]!).Any(step => (string?)step["step"] == "verify_capture"));
@@ -95,23 +99,48 @@ namespace YTray.Tests
 
                 const string text = "你好 YTray";
                 var typed = await Call("type_text", new JObject { ["window_id"] = window,
-                    ["state_id"] = clicked["structuredContent"]!["state_id"], ["text"] = text });
+                    ["state_id"] = clicked["structuredContent"]!["state_id"], ["text"] = text, ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(typed.Value<bool>("isError"), typed.ToString());
                 await WaitForState(fixtureState, row => (string?)row["text"] == text);
 
-                var controls = await Call("get_window_state", new JObject { ["window_id"] = coveringWindow.ToInt64(), ["detail"] = "full" });
+                Task<JObject> ReadControls() => Call("get_window_state", new JObject { ["window_id"] = coveringWindow.ToInt64(), ["detail"] = "full" });
+                JObject Control(JObject observed, string label) {
+                    var controlState = observed["structuredContent"]!;
+                    var layout = (string)controlState["tree_markdown"]!;
+                    var match = System.Text.RegularExpressions.Regex.Match(layout, @"\[(\d+)\][^\n]*" + System.Text.RegularExpressions.Regex.Escape(label));
+                    Assert.IsTrue(match.Success, layout);
+                    return new JObject { ["window_id"] = coveringWindow.ToInt64(), ["state_id"] = controlState["state_id"],
+                        ["element_index"] = int.Parse(match.Groups[1].Value) };
+                }
+                var controls = await ReadControls();
                 Assert.IsFalse(controls.Value<bool>("isError"), controls.ToString());
                 Assert.IsFalse(HasImage(controls));
                 Assert.AreEqual(window, GetForegroundWindow().ToInt64(), "Reading available controls needs no foreground access");
-                var layout = (string)controls["structuredContent"]!["tree_markdown"]!;
-                var button = System.Text.RegularExpressions.Regex.Match(layout, @"\[(\d+)\].*\bIncrement\b");
-                Assert.IsTrue(button.Success, layout);
-                var nativeClick = await Call("click", new JObject { ["window_id"] = coveringWindow.ToInt64(),
-                    ["state_id"] = controls["structuredContent"]!["state_id"], ["element_index"] = int.Parse(button.Groups[1].Value) });
+                var nativeClick = await Call("click", Control(controls, "Increment"));
                 Assert.IsFalse(nativeClick.Value<bool>("isError"), nativeClick.ToString());
                 Assert.IsTrue((nativeClick["structuredContent"]!["operation"]!["steps"] as JArray)!.Any(step => (string?)step["step"] == "invoke_control"));
                 Assert.AreEqual(window, GetForegroundWindow().ToInt64(), "A native button invocation must stay in the background");
                 await WaitForState(blockerState, row => row.Value<int>("count") == 1);
+
+                var backgroundText = Control(await ReadControls(), "Message");
+                backgroundText["text"] = "后台输入 🚀";
+                var entered = await Call("type_text", backgroundText);
+                Assert.IsFalse(entered.Value<bool>("isError"), entered.ToString());
+                await WaitForState(blockerState, row => row.Value<string>("text") == "后台输入 🚀");
+                Assert.AreEqual(window, GetForegroundWindow().ToInt64());
+
+                var scroll = Control(await ReadControls(), "FixtureScroll");
+                scroll["direction"] = "down";
+                var scrolled = await Call("scroll", scroll);
+                Assert.IsFalse(scrolled.Value<bool>("isError"), scrolled.ToString());
+                await WaitForState(blockerState, row => row.Value<double>("scroll") > 0);
+                Assert.AreEqual(window, GetForegroundWindow().ToInt64());
+
+                var unsupported = await Call("click", Control(await ReadControls(), "Count: 1"));
+                Assert.AreEqual("BackgroundUnavailable", (string?)unsupported["structuredContent"]?["error"]?["code"], unsupported.ToString());
+                Assert.AreEqual("NotStarted", (string?)unsupported["structuredContent"]?["error"]?["execution_state"]);
+                Assert.AreEqual(window, GetForegroundWindow().ToInt64());
+                Assert.AreEqual(1, (await WaitForState(blockerState, _ => true)).Value<int>("count"));
 
                 var beforeChange = await Call("get_window_state", new JObject { ["window_id"] = window, ["max_image_dimension"] = 320 });
                 using var oldFrame = ReadImage(beforeChange);
@@ -120,7 +149,7 @@ namespace YTray.Tests
                 await WaitForState(fixtureState, row => row.Value<bool>("targetChanged"));
                 await Task.Delay(TimeSpan.FromSeconds(11));
                 var changed = await Call("click", new JObject { ["window_id"] = window, ["state_id"] = beforeChange["structuredContent"]!["state_id"],
-                    ["x"] = oldPoint.X, ["y"] = oldPoint.Y });
+                    ["x"] = oldPoint.X, ["y"] = oldPoint.Y, ["delivery_mode"] = "foreground" });
                 Assert.IsTrue(changed.Value<bool>("isError"));
                 var error = changed["structuredContent"]?["error"];
                 Assert.AreEqual("ViewChanged", (string?)error?["code"], (string?)changed["content"]?[0]?["text"]);
@@ -141,7 +170,7 @@ namespace YTray.Tests
                 File.WriteAllText(fixtureState + ".change-decoration", "");
                 await WaitForState(fixtureState, row => row.Value<bool>("decorationChanged"));
                 var selectedAgain = await Call("click", new JObject { ["window_id"] = window, ["state_id"] = changed["structuredContent"]!["state_id"],
-                    ["x"] = newPoint.X, ["y"] = newPoint.Y,
+                    ["x"] = newPoint.X, ["y"] = newPoint.Y, ["delivery_mode"] = "foreground",
                     ["target_region"] = new JObject { ["x"] = newPoint.X - 14, ["y"] = newPoint.Y - 12, ["width"] = 29, ["height"] = 25 },
                     ["verify_regions"] = new JArray(new JObject { ["x"] = 45, ["y"] = 46, ["width"] = 70, ["height"] = 12 }) });
                 Assert.IsFalse(selectedAgain.Value<bool>("isError"), (string?)selectedAgain["content"]?[0]?["text"]);
@@ -149,7 +178,7 @@ namespace YTray.Tests
                 await WaitForState(fixtureState, row => row.Value<int>("count") == 2);
 
                 async Task MinimizeBehindFixtureAsync() {
-                    var front = await Call("activate_window", new JObject { ["window_id"] = coveringWindow.ToInt64() });
+                    var front = await Call("activate_window", new JObject { ["window_id"] = coveringWindow.ToInt64(), ["delivery_mode"] = "foreground" });
                     Assert.IsFalse(front.Value<bool>("isError"), front.ToString());
                     const int showMinimizedNoActivate = 7;
                     ShowWindow(new IntPtr(window), showMinimizedNoActivate);
@@ -162,7 +191,14 @@ namespace YTray.Tests
                 Assert.IsFalse(HasImage(textOnly));
                 Assert.AreEqual(coveringWindow, GetForegroundWindow());
                 Assert.IsTrue(WindowsApplicationControl.IsMinimized(new IntPtr(window)));
-                var fallback = await Call("get_window_state", new JObject { ["window_id"] = window, ["max_image_dimension"] = 320 });
+                var unavailable = await Call("get_window_state", new JObject { ["window_id"] = window, ["include_screenshot"] = true });
+                Assert.IsFalse(HasImage(unavailable));
+                StringAssert.Contains((string?)unavailable["structuredContent"]?["screenshot_error"], "最小化");
+                var boundsDenied = await Call("set_window_bounds", new JObject { ["window_id"] = window, ["width"] = 360 });
+                Assert.AreEqual("ForegroundRequired", (string?)boundsDenied["structuredContent"]?["error"]?["code"], boundsDenied.ToString());
+                Assert.AreEqual(coveringWindow, GetForegroundWindow());
+                Assert.IsTrue(WindowsApplicationControl.IsMinimized(new IntPtr(window)));
+                var fallback = await Call("get_window_state", new JObject { ["window_id"] = window, ["max_image_dimension"] = 320, ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(fallback.Value<bool>("isError"), fallback.ToString());
                 Assert.IsTrue(fallback["structuredContent"]!.Value<bool>("foreground_for_capture"), (string?)fallback["content"]?[0]?["text"]);
                 Assert.AreEqual("screen", (string?)fallback["structuredContent"]!["screenshot_source"]);
@@ -178,6 +214,8 @@ namespace YTray.Tests
                 var restricted = await Call("get_window_state", new JObject { ["window_id"] = window });
                 Assert.IsFalse(HasImage(restricted));
                 Assert.IsNotNull(restricted["structuredContent"]?["screenshot_error"]);
+                var restrictedForeground = await Call("get_window_state", new JObject { ["window_id"] = window, ["include_screenshot"] = true, ["delivery_mode"] = "foreground" });
+                Assert.AreEqual("ScopeDenied", (string?)restrictedForeground["structuredContent"]?["error"]?["code"], restrictedForeground.ToString());
                 Assert.AreEqual(coveringWindow, GetForegroundWindow());
                 Assert.IsTrue(WindowsApplicationControl.IsMinimized(new IntPtr(window)));
             } finally {
@@ -223,7 +261,7 @@ namespace YTray.Tests
 
                 var listed = await Call("list_windows", new JObject { ["app"] = "YTray Drawn Fixture" });
                 var owner = listed["structuredContent"]!["windows"]!.Single().Value<long>("window_id");
-                var activated = await Call("activate_window", new JObject { ["window_id"] = owner, ["include_screenshot"] = false });
+                var activated = await Call("activate_window", new JObject { ["window_id"] = owner, ["include_screenshot"] = false, ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(activated.Value<bool>("isError"), (string?)activated["content"]?[0]?["text"]);
                 Assert.IsFalse(HasImage(activated));
                 var nativePopup = activated["structuredContent"]!["related_windows"]!.Single();
@@ -233,7 +271,7 @@ namespace YTray.Tests
                 Assert.AreEqual(owner, GetForegroundWindow().ToInt64());
 
                 var key = await Call("press_key", new JObject { ["window_id"] = nativePopup["window_id"],
-                    ["state_id"] = nativePopup["state_id"], ["key"] = "enter", ["include_screenshot"] = false });
+                    ["state_id"] = nativePopup["state_id"], ["key"] = "enter", ["include_screenshot"] = false, ["delivery_mode"] = "foreground" });
                 var rejected = key["structuredContent"]!;
                 Assert.AreEqual(0, (await WaitForState(fixtureState, _ => true)).Value<int>("popupActivations"),
                     "A keyboard action must leave a WS_EX_NOACTIVATE popup visible and keep the owner's focus.");
@@ -245,7 +283,7 @@ namespace YTray.Tests
                 Assert.IsFalse(rejected["operation"]!["steps"]!.Any(step => (string?)step["step"] == "activate"));
                 Assert.AreEqual(owner, GetForegroundWindow().ToInt64());
 
-                var observed = await Call("activate_window", new JObject { ["window_id"] = owner });
+                var observed = await Call("activate_window", new JObject { ["window_id"] = owner, ["delivery_mode"] = "foreground" });
                 var popup = observed["structuredContent"]!["related_windows"]!.Single();
                 Assert.AreEqual(owner, popup.Value<long>("owner_window_id"));
                 Assert.AreEqual("window_render", (string?)popup["screenshot_source"]);
@@ -254,7 +292,7 @@ namespace YTray.Tests
                 Assert.AreEqual(popup.Value<int>("image_width"), image.Width);
                 Assert.AreEqual(popup.Value<int>("image_height"), image.Height);
                 var point = FindColor(image, Color.FromArgb(44, 109, 174));
-                var selection = new JObject { ["window_id"] = popupId, ["state_id"] = popup["state_id"], ["x"] = point.X, ["y"] = point.Y };
+                var selection = new JObject { ["window_id"] = popupId, ["state_id"] = popup["state_id"], ["x"] = point.X, ["y"] = point.Y, ["delivery_mode"] = "foreground" };
                 var clicked = await Call("click", selection);
                 Assert.IsFalse(clicked.Value<bool>("isError"), (string?)clicked["content"]?[0]?["text"]);
                 Assert.AreEqual("matched", (string?)clicked["structuredContent"]?["visual_verification"]);
@@ -312,15 +350,15 @@ namespace YTray.Tests
                 }
                 fixture.Refresh();
                 var window = fixture.MainWindowHandle.ToInt64();
-                var initial = await Call("activate_window", new JObject { ["window_id"] = window });
+                var initial = await Call("activate_window", new JObject { ["window_id"] = window, ["delivery_mode"] = "foreground" });
                 using var image = ReadImage(initial);
                 var point = FindColor(image, Color.FromArgb(44, 109, 174));
                 Task<JObject> Click(JObject observed) => Call("click", new JObject { ["window_id"] = window,
-                    ["state_id"] = observed["structuredContent"]!["state_id"], ["x"] = point.X, ["y"] = point.Y, ["include_screenshot"] = true });
+                    ["state_id"] = observed["structuredContent"]!["state_id"], ["x"] = point.X, ["y"] = point.Y, ["include_screenshot"] = true, ["delivery_mode"] = "foreground" });
                 var focused = await Click(initial);
                 Assert.IsFalse(focused.Value<bool>("isError"), (string?)focused["content"]?[0]?["text"]);
                 var draft = await Call("type_text", new JObject { ["window_id"] = window,
-                    ["state_id"] = focused["structuredContent"]!["state_id"], ["text"] = "Draft", ["include_screenshot"] = true });
+                    ["state_id"] = focused["structuredContent"]!["state_id"], ["text"] = "Draft", ["include_screenshot"] = true, ["delivery_mode"] = "foreground" });
                 await WaitForState(stateFile, row => (string?)row["text"] == "Draft");
 
                 File.WriteAllText(stateFile + ".blink-caret", "");

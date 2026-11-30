@@ -9,15 +9,14 @@ using YTray.Models;
 
 namespace YTray.Core.SystemControl
 {
-    // The native master switch owns this credential. Runtime restarts and Windows
-    // unlock reuse it; switching off revokes it. DPAPI binds it to this Windows user.
+    // DPAPI binds the stored credential to the current Windows user.
     internal sealed class ControlAccessStore
     {
         private readonly string _directory;
         private readonly string _corruptMessage;
         internal string Path { get; }
         internal ControlAccessStore(string applicationDirectory, string directory = "ComputerControl", string file = "access.bin",
-            string corruptMessage = "电脑控制配置已损坏，请关闭后重新开启。")
+            string corruptMessage = "无法读取电脑控制授权。请点击「刷新授权」，然后重新复制 MCP 配置。")
         {
             _directory = System.IO.Path.Combine(applicationDirectory, directory);
             Path = System.IO.Path.Combine(_directory, file);
@@ -27,10 +26,14 @@ namespace YTray.Core.SystemControl
         {
             PrivateDirectory(_directory);
             if (restore && File.Exists(Path)) {
-                var bytes = ProtectedData.Unprotect(File.ReadAllBytes(Path), null, DataProtectionScope.CurrentUser);
-                var token = Encoding.UTF8.GetString(bytes);
-                if (Convert.FromBase64String(token).Length != 32) throw new IOException(_corruptMessage);
-                return token;
+                try {
+                    var bytes = ProtectedData.Unprotect(File.ReadAllBytes(Path), null, DataProtectionScope.CurrentUser);
+                    var token = Encoding.UTF8.GetString(bytes);
+                    if (Convert.FromBase64String(token).Length != 32) throw new IOException(_corruptMessage);
+                    return token;
+                } catch (Exception error) when (error is CryptographicException or FormatException) {
+                    throw new IOException(_corruptMessage, error);
+                }
             }
             var secret = ControlJson.Secret();
             var encrypted = ProtectedData.Protect(Encoding.UTF8.GetBytes(secret), null, DataProtectionScope.CurrentUser);

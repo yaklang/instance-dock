@@ -47,7 +47,7 @@ namespace YTray.Core
         {
             if (!Settings.ComputerControlEnabled) return;
             StartControlGateway();
-            await SystemControl.RestoreAsync();
+            await SystemControl.EnableAsync();
         }
         public async Task RepairComputerControlAsync()
         {
@@ -733,7 +733,7 @@ namespace YTray.Core
                     var hwnd = YTray.Native.WindowEnum.FindFirstVisibleWindow(p.Id);
                     if (hwnd != IntPtr.Zero)
                     {
-                        YTray.Native.Win32.ShowWindow(hwnd, YTray.Native.Win32.SW_RESTORE);
+                        YTray.Native.Win32.ShowWindowAsync(hwnd, YTray.Native.Win32.SW_RESTORE);
                         YTray.Native.Win32.SetForegroundWindow(hwnd);
                     }
                 }
@@ -1262,8 +1262,9 @@ namespace YTray.Core
                             ? aumid
                             : i.AppUserModelId!;
                         i.AppUserModelId = appliedAumid;
-                        BrowserProcessIcon.ApplyToProcessWindow(i.Id, i.ProcessID, ApplicationDirectory,
-                            appliedAumid, $"{i.RuntimeName} · {i.DockBadge}");
+                        await BrowserProcessIcon.ApplyToProcessWindowAsync(i.Id, i.ProcessID, ApplicationDirectory,
+                            appliedAumid, launch.InitializationCancellation);
+                        if (!IsCurrentLaunch(launch, token)) return;
                         Save();
                     }
                 }

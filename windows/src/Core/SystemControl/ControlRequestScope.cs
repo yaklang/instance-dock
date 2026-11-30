@@ -4,7 +4,7 @@ using YTray.Models;
 namespace YTray.Core.SystemControl
 {
     // One public call owns this mutable record across awaits and composed inputs.
-    // Worker reconnection preserves the grant; a user toggle replaces it.
+    // Worker reconnection preserves the grant. Stopping control or refreshing authorization revokes it.
     internal sealed class ControlRequestScope
     {
         private readonly ControlSessionOptions _grant;

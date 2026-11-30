@@ -60,14 +60,27 @@ namespace YTray.ControlFixture
                 });
             };
             increment.Click += (_, __) => { count++; countValue.Text = "Count: " + count; Save(); };
-            window.PreviewKeyDown += (_, e) => { if (e.Key == Key.F2) { increment.Content = "Renamed"; Save(); e.Handled = true; } };
+            var renameButton = args[0] + ".rename-button";
+            var changes = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            changes.Tick += (_, __) => {
+                if (Consume(renameButton)) { increment.Content = "Renamed"; Save(); }
+            };
             message.TextChanged += (_, __) => Save(); message.KeyDown += (_, e) => { if (e.Key == Key.Return) { submissions++; window.Title = "YTray Control Fixture · Submitted " + submissions; Save(); } };
             message.SelectionChanged += (_, __) => Save();
-            scroll.ScrollChanged += (_, __) => Save(); window.Loaded += (_, __) => Save(); window.LocationChanged += (_, __) => Save(); window.Closed += (_, __) => listener.Stop();
+            scroll.ScrollChanged += (_, __) => Save(); window.LocationChanged += (_, __) => Save();
+            window.Loaded += (_, __) => { changes.Start(); Save(); };
+            window.Closed += (_, __) => { changes.Stop(); listener.Stop(); };
             _ = Task.Run(async () => { while (true) { try { using var client = await listener.AcceptTcpClientAsync(); using var stream = client.GetStream(); var buffer = new byte[2048]; var n = await stream.ReadAsync(buffer, 0, buffer.Length); if (!Encoding.ASCII.GetString(buffer, 0, n).StartsWith("GET /state ", StringComparison.Ordinal)) continue;
                 var body = Encoding.UTF8.GetBytes(await window.Dispatcher.InvokeAsync(State)); var header = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + body.Length + "\r\n\r\n"); await stream.WriteAsync(header, 0, header.Length); await stream.WriteAsync(body, 0, body.Length);
             } catch { return; } } });
             app.Run(window);
+        }
+
+        private static bool Consume(string file)
+        {
+            if (!File.Exists(file)) return false;
+            try { File.Delete(file); return true; }
+            catch (IOException) { return false; }
         }
 
         private static void RunDrawnWindow(string statePath, bool withPopup)
@@ -94,12 +107,6 @@ namespace YTray.ControlFixture
                 if (Consume(statePath + ".blink-caret")) { surface.ShowCaret(true); caretTimer.Start(); }
                 if (Consume(statePath + ".change-text")) surface.ChangeText();
             };
-            bool Consume(string file)
-            {
-                if (!File.Exists(file)) return false;
-                try { File.Delete(file); return true; }
-                catch (IOException) { return false; }
-            }
             surface.Changed += Save;
             window.Loaded += (_, __) => {
                 if (withPopup) {

@@ -72,6 +72,7 @@ namespace YTray.Core
                 await _environmentSession.StartAsync(Instance.DebugPort);
             }
 
+            internal CancellationToken InitializationCancellation => _initialization.Token;
             internal void CancelInitialization() => _initialization.Cancel();
 
             public Process Process { get; }

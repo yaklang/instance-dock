@@ -101,7 +101,7 @@ namespace YTray.Tests
                 }
                 Assert.IsFalse((await Call("system_status", new JObject(), task: false)).Value<bool>("isError"));
                 var window = target.Handle.ToInt64();
-                var activated = await Call("activate_window", new JObject { ["window_id"] = window });
+                var activated = await Call("activate_window", new JObject { ["window_id"] = window, ["delivery_mode"] = "foreground" });
                 Assert.IsFalse(activated.Value<bool>("isError"), activated.ToString());
                 var state = (JObject)activated["structuredContent"]!;
                 var inspected = await controller.InspectAsync(target, false, CancellationToken.None);
@@ -118,7 +118,7 @@ namespace YTray.Tests
                 for (var i = 0; i < 6; i++)
                     Assert.IsFalse((await Call("list_windows", new JObject())).Value<bool>("isError"));
                 var failed = await Call("press_key", new JObject { ["window_id"] = window, ["key"] = "f99",
-                    ["state_id"] = clicked["structuredContent"]!["state_id"] });
+                    ["state_id"] = clicked["structuredContent"]!["state_id"], ["delivery_mode"] = "foreground" });
                 Assert.IsTrue(failed.Value<bool>("isError"));
                 var operation = failed["structuredContent"]!["operation"]!;
                 var steps = (JArray)operation["steps"]!;

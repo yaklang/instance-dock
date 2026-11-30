@@ -247,11 +247,14 @@ namespace YTray.Native
         private JObject Act(string method, WindowsControlTarget? target, JObject args, WaitHandle? cancellation, Action<string> stage)
         {
             ControlCancellation.Check(cancellation);
-            var foreground = (string?)args["delivery_mode"] != "background";
+            var foreground = (string?)args["delivery_mode"] == "foreground";
             var window = target?.Handle ?? IntPtr.Zero;
             var compact = args["_compact_action"] as JObject;
             var visualCaptureId = (string?)args["_verify_capture_id"];
-            if (method == "drag" && (!foreground || target == null || target.IsOwned || visualCaptureId == null))
+            var focusBeforeKey = method == "press_key" && args["_focus_before_key"]?.Value<bool>() == true;
+            if (!foreground && (target == null || method == "drag" || method == "press_key" && !focusBeforeKey))
+                throw new ControlException("ForegroundRequired", "此操作需要显式指定 delivery_mode 为 foreground。");
+            if (method == "drag" && (target == null || target.IsOwned || visualCaptureId == null))
                 throw new ControlException("ScreenshotRequired", "拖拽需要绑定主窗口最新截图并在前台执行。");
             var popup = visualCaptureId != null && target?.IsOwned == true ? target : null;
             var expected = compact?["expected_control"] as JObject;
@@ -300,15 +303,6 @@ namespace YTray.Native
                 }
             }
             var dragEnd = method == "drag" ? ImagePoint("to_x", "to_y") : Point.Empty;
-            Action? nativeClick = null;
-            IScroll? nativeScroll = null;
-            if (!foreground && compact?.Value<bool>("prefer_native_control") == true) {
-                if (method == "click" && element != null) nativeClick = FindClickAction(element, cancellation, includeAncestors: false);
-                if (method == "scroll" && element != null) nativeScroll = FindScrollPattern(element, window, point, (string?)args["direction"] ?? "down");
-                if (nativeClick == null && nativeScroll == null)
-                    return new ControlException("ForegroundRequired", "该控件需要前台指针输入", "NotStarted").Result();
-            }
-            var nativeHandle = element?.Current(30020) is int handle && handle != 0 ? new IntPtr(handle) : window;
             if (foreground) WindowsNativeInput.RequireForeground(window, popup);
             // Keyboard operations without an explicit element still indicate the
             // actual focused field, using one property read rather than a tree walk.
@@ -380,43 +374,44 @@ namespace YTray.Native
                         break;
                     case "click":
                         var button = (string?)args["button"] ?? "left"; var count = (int?)args["count"] ?? 1;
-                        if (nativeClick != null) {
+                        if (!foreground) {
+                            if (button != "left" || count != 1)
+                                throw new ControlException("BackgroundUnavailable", "后台控件点击仅支持单次左键动作。右键、中键或多次点击需要显式指定 foreground。");
+                            if (element == null || FindClickAction(element, cancellation, includeAncestors: args["element_token"] == null) is not Action invoke)
+                                throw new ControlException("BackgroundUnavailable", "目标位置没有支持后台点击的控件。请选择新的控件编号，或显式指定 foreground。");
                             stage("invoke_control");
                             ControlCancellation.Check(cancellation);
-                            nativeClick(); break;
+                            invoke(); break;
                         }
                         stage("click");
-                        if (element != null && button == "left" && count == 1) {
-                            if (!foreground && FindClickAction(element, cancellation, includeAncestors: true) is Action invoke) {
-                                ControlCancellation.Check(cancellation);
-                                invoke(); break;
-                            }
-                            if (foreground && args["x"] == null && expected != null && ClickControl(window, element, (string?)expected["role"], cancellation)) break;
-                        }
-                        WindowsNativeInput.Click(window, point.X, point.Y, button, count, foreground, cancellation,
+                        if (element != null && button == "left" && count == 1 && args["x"] == null && expected != null
+                            && ClickControl(window, element, (string?)expected["role"], cancellation)) break;
+                        WindowsNativeInput.Click(window, point.X, point.Y, button, count, foreground: true, cancellation,
                             includeOwnedWindows: visualCaptureId == null, popup: popup); break;
                     case "type_text":
                         var text = (string?)args["text"] ?? "";
                         var postCharacters = (string?)compact?["input_method"] == "window_message";
-                        if (foreground && compact != null) {
+                        if (!foreground) {
+                            if (postCharacters || element == null || !TryPattern<IValue>(element, 10002, out var value)
+                                || element.Current(30046) is not false || element.Current(30045) is not string currentText)
+                                throw new ControlException("BackgroundUnavailable", "后台输入需要可读、可写的文本控件。请选择输入框的控件编号，或显式指定 foreground。");
+                            stage("type_text");
+                            ControlCancellation.Check(cancellation);
+                            value!.SetValue(currentText + text); break;
+                        }
+                        if (compact != null) {
                             var failed = TypeIntoFocusedControl(window, element, text, compact, cancellation, postCharacters, stage);
                             if (failed != null) return failed;
                             break;
                         }
-                        if (foreground && element != null) {
+                        if (element != null) {
                             stage("focus");
                             ControlCancellation.Check(cancellation);
                             element.SetFocus();
                         }
                         stage("type_text");
-                        if (!foreground && !postCharacters && element != null && nativeHandle == window && TryPattern<IValue>(element, 10002, out var value)) {
-                            var updated = (element.Current(30045) as string ?? "") + text;
-                            ControlCancellation.Check(cancellation);
-                            value!.SetValue(updated); break;
-                        }
-                        WindowsNativeInput.Text(foreground ? window : nativeHandle, text, foreground, cancellation, postCharacters); break;
+                        WindowsNativeInput.Text(window, text, foreground: true, cancellation, postCharacters); break;
                     case "press_key":
-                        var focusBeforeKey = args["_focus_before_key"]?.Value<bool>() == true;
                         if (focusBeforeKey) WindowsNativeInput.RequireForeground(window);
                         if ((foreground || focusBeforeKey) && element != null) {
                             stage("focus");
@@ -424,15 +419,14 @@ namespace YTray.Native
                             element.SetFocus();
                         }
                         stage("press_key");
+                        var nativeHandle = element?.Current(30020) is int handle && handle != 0 ? new IntPtr(handle) : window;
                         WindowsNativeInput.Press(foreground ? window : nativeHandle, (string?)args["key"] ?? "", (args["modifiers"] as JArray ?? new JArray()).Values<string>()!, foreground, cancellation); break;
                     case "scroll":
-                        stage(nativeScroll != null ? "scroll_control" : "scroll");
                         var direction = (string?)args["direction"] ?? "down"; var amount = Math.Max(1, Math.Min(50, (int?)args["amount"] ?? 3));
-                        var scroll = nativeScroll;
-                        if (scroll == null && !foreground && element != null) TryPattern(element, 10004, out scroll);
-                        if (foreground && compact != null && target != null)
-                            scroll = FindScrollPattern(args["x"] == null ? element : null, window, point, direction);
+                        var scroll = !foreground || compact != null && target != null
+                            ? FindScrollPattern(args["x"] == null ? element : null, window, point, direction) : null;
                         if (scroll != null) {
+                            stage("scroll_control");
                             for (var i = 0; i < amount; i++) {
                                 if (foreground) {
                                     try { WindowsNativeInput.RequireForeground(window); }
@@ -443,7 +437,10 @@ namespace YTray.Native
                             }
                             break;
                         }
-                        WindowsNativeInput.Scroll(window, point.X, point.Y, direction, amount, foreground, cancellation); break;
+                        if (!foreground)
+                            throw new ControlException("BackgroundUnavailable", "目标控件不支持该方向的后台滚动。请选择可滚动控件，或显式指定 foreground。");
+                        stage("scroll");
+                        WindowsNativeInput.Scroll(window, point.X, point.Y, direction, amount, foreground: true, cancellation); break;
                     default: throw new ControlException("UnknownTool", "不支持的原生操作：" + method);
                 }
                 feedback.Complete();

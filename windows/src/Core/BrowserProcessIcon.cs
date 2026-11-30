@@ -5,6 +5,8 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using YTray.Models;
 using YTray.Native;
 
@@ -17,6 +19,7 @@ namespace YTray.Core
     /// </summary>
     public static class BrowserProcessIcon
     {
+        private const uint IconMessageTimeoutMs = 250;
         private static readonly object IconHandleLock = new object();
         private static readonly Dictionary<Guid, List<SafeIconHandle>> LiveIconHandles =
             new Dictionary<Guid, List<SafeIconHandle>>();
@@ -65,64 +68,76 @@ namespace YTray.Core
         /// Apply the generated icon and matching AUMID metadata to Chrome's live top-level window.
         /// A shortcut alone does not change an already-created taskbar button; WM_SETICON does.
         /// </summary>
-        public static bool ApplyToProcessWindow(Guid instanceId, int processId, string applicationDirectory,
-            string aumid, string displayName)
+        internal static Task<bool> ApplyToProcessWindowAsync(Guid instanceId, int processId, string applicationDirectory,
+            string aumid, CancellationToken cancellation = default)
         {
-            var hwnd = Native.WindowEnum.FindFirstVisibleWindow(processId);
-            if (hwnd == IntPtr.Zero) hwnd = Native.WindowEnum.FindAnyVisibleWindow(processId);
-            if (hwnd == IntPtr.Zero) return false;
-            var icoPath = IconPath(instanceId, applicationDirectory);
-            if (!File.Exists(icoPath)) return false;
-
-            SafeIconHandle? bigOwner = null;
-            SafeIconHandle? smallOwner = null;
-            try
+            cancellation.ThrowIfCancellationRequested();
+            List<SafeIconHandle> installed;
+            lock (IconHandleLock)
             {
-                bigOwner = SafeIconHandle.Own(Native.Win32.LoadImage(IntPtr.Zero, icoPath,
-                    Native.Win32.IMAGE_ICON, 32, 32, Native.Win32.LR_LOADFROMFILE));
-                smallOwner = SafeIconHandle.Own(Native.Win32.LoadImage(IntPtr.Zero, icoPath,
-                    Native.Win32.IMAGE_ICON, 16, 16, Native.Win32.LR_LOADFROMFILE));
-                if (bigOwner.IsInvalid && smallOwner.IsInvalid) return false;
-
-                var handles = new List<SafeIconHandle>();
-                List<SafeIconHandle>? previousHandles;
-                lock (IconHandleLock)
+                if (!LiveIconHandles.TryGetValue(instanceId, out installed))
                 {
-                    // Install the replacement before releasing the previous HICONs. Destroying the
-                    // old owners first leaves a short dangling native pointer in the HWND and can
-                    // race an Explorer repaint.
-                    if (!bigOwner.IsInvalid)
-                    {
-                        Native.Win32.SendMessage(hwnd, Native.Win32.WM_SETICON,
-                            (IntPtr)Native.Win32.ICON_BIG, bigOwner.DangerousGetHandle());
-                        handles.Add(bigOwner);
-                        bigOwner = null;
-                    }
-                    if (!smallOwner.IsInvalid)
-                    {
-                        Native.Win32.SendMessage(hwnd, Native.Win32.WM_SETICON,
-                            (IntPtr)Native.Win32.ICON_SMALL, smallOwner.DangerousGetHandle());
-                        Native.Win32.SendMessage(hwnd, Native.Win32.WM_SETICON,
-                            (IntPtr)Native.Win32.ICON_SMALL2, smallOwner.DangerousGetHandle());
-                        handles.Add(smallOwner);
-                        smallOwner = null;
-                    }
-                    LiveIconHandles.TryGetValue(instanceId, out previousHandles);
-                    LiveIconHandles[instanceId] = handles;
+                    installed = new List<SafeIconHandle>(2);
+                    LiveIconHandles.Add(instanceId, installed);
                 }
-                if (previousHandles != null)
-                    foreach (var previousHandle in previousHandles)
-                        previousHandle.Dispose();
+            }
 
-                bool changed;
-                return Native.Win32.EnsureWindowAppProperties(
-                    hwnd, aumid, icoPath + ",0", false, out changed);
-            }
-            finally
+            return Task.Run(() =>
             {
-                bigOwner?.Dispose();
-                smallOwner?.Dispose();
-            }
+                var hwnd = WindowEnum.FindFirstVisibleWindow(processId);
+                if (hwnd == IntPtr.Zero) hwnd = WindowEnum.FindAnyVisibleWindow(processId);
+                var icoPath = IconPath(instanceId, applicationDirectory);
+                if (hwnd == IntPtr.Zero || !File.Exists(icoPath)) return false;
+
+                var attempted = new List<SafeIconHandle>(2);
+                try
+                {
+                    return SetIcon(32, Win32.ICON_BIG) && SetIcon(16, Win32.ICON_SMALL, Win32.ICON_SMALL2)
+                        && attempted.Count != 0 && CanUpdateWindow()
+                        && Win32.EnsureWindowAppProperties(hwnd, aumid, icoPath + ",0", false, out _);
+                }
+                finally
+                {
+                    // A timed-out message can finish in the window procedure later. Keep any
+                    // icons it might use until this instance's window icons are released.
+                    lock (IconHandleLock)
+                    {
+                        if (LiveIconHandles.TryGetValue(instanceId, out var current) && ReferenceEquals(installed, current))
+                        {
+                            installed.AddRange(attempted);
+                            attempted.Clear();
+                        }
+                    }
+                    foreach (var icon in attempted) icon.Dispose();
+                }
+
+                bool SetIcon(int size, params int[] slots)
+                {
+                    var icon = SafeIconHandle.Own(Win32.LoadImage(IntPtr.Zero, icoPath,
+                        Win32.IMAGE_ICON, size, size, Win32.LR_LOADFROMFILE));
+                    if (icon.IsInvalid)
+                    {
+                        icon.Dispose();
+                        return true;
+                    }
+
+                    attempted.Add(icon);
+                    foreach (var slot in slots)
+                    {
+                        if (!CanUpdateWindow() || !Win32.TrySendMessage(hwnd, Win32.WM_SETICON, (IntPtr)slot,
+                            icon.DangerousGetHandle(), IconMessageTimeoutMs, out _)) return false;
+                    }
+                    return true;
+                }
+
+                bool CanUpdateWindow()
+                {
+                    if (cancellation.IsCancellationRequested || Win32.GetWindowThreadProcessId(hwnd, out var owner) == 0
+                        || owner != processId) return false;
+                    lock (IconHandleLock)
+                        return LiveIconHandles.TryGetValue(instanceId, out var current) && ReferenceEquals(installed, current);
+                }
+            }, cancellation);
         }
 
         private static void ReleaseWindowIcons(Guid instanceId)

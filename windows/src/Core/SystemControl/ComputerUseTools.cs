@@ -56,7 +56,10 @@ namespace YTray.Core.SystemControl
                     ["annotations"] = new JObject { ["readOnlyHint"] = !HasOperationFeedback(name) }
                 };
             }
-            JObject Window() => new JObject { ["window_id"] = Property("integer", "Window ID from list_windows or the previous action. 0 means the primary desktop.") };
+            JObject DeliveryMode() => new JObject { ["type"] = "string", ["enum"] = new JArray("background", "foreground"),
+                ["default"] = "background", ["description"] = "Background is the default. Explicit foreground also requires local foreground authorization." };
+            JObject Window() => new JObject { ["window_id"] = Property("integer", "Window ID from list_windows or the previous action. 0 means the primary desktop."),
+                ["delivery_mode"] = DeliveryMode() };
             JObject Screenshot() => Property("boolean", "Defaults to false. Request an image when the native layout does not expose the target or you need visual details.");
             JObject NativeFirstScreenshot() => Property("boolean", "Omit to try a window screenshot only when the native layout is unavailable. True also requests a screenshot when controls are available. False reads controls only.");
             JObject ImageRectangle() => new JObject { ["type"] = "object", ["required"] = new JArray("x", "y", "width", "height"),
@@ -66,7 +69,6 @@ namespace YTray.Core.SystemControl
             JObject Input() {
                 var p = Window();
                 p["state_id"] = Property("string", "Pass the state_id returned with the control number or image. Superseded states are rejected. Window-image clicks can recheck the latest image after its freshness period.");
-                p["delivery_mode"] = new JObject { ["type"] = "string", ["enum"] = new JArray("foreground", "background"), ["description"] = "By default, use a native control pattern in the background when available for a numbered click or scroll. Activate the window for pointer or keyboard input when authorized. An explicit mode overrides this choice." };
                 p["include_screenshot"] = Screenshot();
                 return p;
             }
@@ -87,9 +89,9 @@ namespace YTray.Core.SystemControl
             click["verify_regions"] = new JObject { ["type"] = "array", ["maxItems"] = 4,
                 ["description"] = "Optional context rectangles in the same image, such as a conversation title and draft text. When both target_region and verify_regions are omitted, the full client area is also checked.",
                 ["items"] = ImageRectangle() };
-            var type = Input(); type["text"] = Property("string", "Text to insert into the focused field."); type["element_index"] = Property("integer", "Optional control to focus first.");
+            var type = Input(); type["text"] = Property("string", "Text to enter."); type["element_index"] = Property("integer", "Select a writable control for background input. Optional when typing into the focused field in foreground mode.");
             type["input_method"] = new JObject { ["type"] = "string", ["enum"] = new JArray("keyboard", "window_message"),
-                ["description"] = "Use standard Unicode keyboard input by default. Choose window_message for a window that accepts Unicode character messages. With that method, select, type, and submit as separate calls." };
+                ["description"] = "Foreground input only. Use Unicode keyboard input or window_message for a compatible window. Select, type, and submit separately with window_message." };
             type["replace"] = Property("boolean", "Select all in the focused field before typing; default false.");
             type["submit"] = Property("boolean", "Press Enter after successful typing and return only the final state; default false.");
             var key = Input(); key["key"] = Property("string", "Key or chord, e.g. ctrl+l, ctrl+t, enter, ctrl+a.");
@@ -97,7 +99,8 @@ namespace YTray.Core.SystemControl
             scroll["amount"] = new JObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 50, ["description"] = "Scroll steps; default 3." };
             scroll["element_index"] = Property("integer", "Optional scrollable control."); scroll["x"] = Property("number"); scroll["y"] = Property("number");
             JObject TopLevelWindow() => new JObject { ["window_id"] = new JObject { ["type"] = "integer", ["minimum"] = 1,
-                ["description"] = "A top-level application window ID from list_windows or the last observation." }, ["include_screenshot"] = Screenshot() };
+                ["description"] = "A top-level application window ID from list_windows or the last observation." }, ["include_screenshot"] = Screenshot(),
+                ["delivery_mode"] = DeliveryMode() };
             var drag = TopLevelWindow();
             drag["state_id"] = Property("string", "State ID from the screenshot containing both endpoints.");
             foreach (var coordinate in new[] { "from_x", "from_y", "to_x", "to_y" })
@@ -110,30 +113,31 @@ namespace YTray.Core.SystemControl
             var tools = new JArray {
                 Tool("list_apps", "Find desktop apps and their running/window status, including a matching notification-area icon when available. Use an app name or EXE with launch_app.", new JObject { ["query"] = Property("string", "Optional app name filter.") }),
                 Tool("list_windows", "List open windows and their window_id values.", new JObject { ["app"] = Property("string", "Optional app name or EXE filter.") }),
-                Tool("get_window_state", "Inspect a window in the background. Read native controls first, then try a window screenshot if the layout is unavailable or an image is requested. Visible owned popups appear in related_windows with their own window_id, state_id and image coordinates. Switch to the foreground for a main-window screenshot only if needed and authorized. Use region or query to narrow the controls, or detail:full for every alias.", read, "window_id"),
+                Tool("get_window_state", "Read native controls and try a window screenshot if the layout is unavailable or an image is requested. Background capture failures return screenshot_error with the layout. Explicit foreground mode permits a main-window capture retry. Visible owned popups have their own window_id, state_id and image coordinates in related_windows.", read, "window_id"),
                 Tool("get_desktop_state", "List windows and primary-display bounds. Request a screenshot before choosing desktop coordinates.", new JObject {
                     ["include_screenshot"] = Screenshot(), ["max_image_dimension"] = new JObject { ["type"] = "integer", ["minimum"] = 100, ["maximum"] = 4096 } }),
                 Tool("system_status", "Check the computer control connection; stale connections recover automatically.", new JObject())
             };
             var grant = _grant;
             if (grant?.ReadOnly != true) {
-                tools.Add(Tool("launch_app", "Activate an existing app window or launch the app if needed. Reuse mode can restore a running app from a uniquely matching notification-area icon. For browsers, pass url to navigate in this same call.", new JObject {
+                tools.Add(Tool("launch_app", "Launch an app or activate an existing window. Requires explicit foreground mode. Reuse can restore a running app from a matching notification-area icon. For browsers, pass url to navigate in this same call.", new JObject {
                     ["app"] = Property("string", "Installed app name, e.g. chrome, notepad, or an EXE path."),
                     ["new_window"] = Property("boolean", "Defaults to reusing an existing window. A browser URL opens a new window by default."),
                     ["url"] = Property("string", "Optional http/https URL to open in a browser."),
-                    ["include_screenshot"] = NativeFirstScreenshot()
+                    ["include_screenshot"] = NativeFirstScreenshot(), ["delivery_mode"] = DeliveryMode()
                 }, "app"));
                 if (grant == null || CanOpenFolder(grant))
-                    tools.Add(Tool("open_folder", "Ask Windows to open an existing folder with its registered handler. Returns the path and whether Windows accepted the request. Use list_windows to identify the resulting window.", new JObject { ["path"] = Property("string", "Absolute Windows filesystem path to the folder.") }, "path"));
-                tools.Add(Tool("activate_window", "Bring a window to the front, restore it if minimized, and return its latest state.", activate, "window_id"));
-                tools.Add(Tool("click", "Click a numbered control or image coordinates. A window-image click with state_id verifies the current target before input, even if the latest image is older than ten seconds. For popup coordinates use the popup's own window_id and state_id while its window group is foreground. If verification fails, use the returned observation to choose again.", click, "window_id"));
-                tools.Add(Tool("type_text", "Focus an optional numbered field and type. Use replace and submit where supported. If TextSequenceUnavailable is returned, select, type, and submit as separate calls, checking the text before submission.", type, "window_id", "text"));
-                tools.Add(Tool("press_key", "Send a key or chord to a window. No control number is needed. Returns updated state.", key, "window_id", "key"));
-                tools.Add(Tool("scroll", "Scroll the window or a numbered control. Returns updated state.", scroll, "window_id", "direction"));
+                    tools.Add(Tool("open_folder", "Open an existing folder with its Windows handler in explicit foreground mode. Use list_windows to find the resulting window.", new JObject {
+                        ["path"] = Property("string", "Absolute Windows filesystem path to the folder."), ["delivery_mode"] = DeliveryMode() }, "path"));
+                tools.Add(Tool("activate_window", "Bring a window to the front, restore it if minimized, and return its latest state. Requires explicit foreground mode.", activate, "window_id"));
+                tools.Add(Tool("click", "Invoke a supported control in the background. Physical clicks require explicit foreground mode. Image clicks verify the target using state_id. Use the popup's own window_id and state_id for popup coordinates.", click, "window_id"));
+                tools.Add(Tool("type_text", "Append text to a numbered writable control in the background. Focused keyboard input, replace and submit require explicit foreground mode.", type, "window_id", "text"));
+                tools.Add(Tool("press_key", "Send a key or chord to a window in explicit foreground mode. Returns updated state.", key, "window_id", "key"));
+                tools.Add(Tool("scroll", "Use a supported scroll control in the background. Physical wheel input requires explicit foreground mode. Returns updated state.", scroll, "window_id", "direction"));
                 if (grant?.AllowForeground != false) {
-                    tools.Add(Tool("drag", "Hold and release the left mouse button along a straight path within one visible window. Use pixel endpoints and state_id from the same window screenshot. YTray rechecks the screenshot and path before input.",
+                    tools.Add(Tool("drag", "Drag along a straight path within one visible window in explicit foreground mode. Use pixel endpoints and state_id from the same window screenshot. YTray rechecks the screenshot and path before input.",
                         drag, "window_id", "state_id", "from_x", "from_y", "to_x", "to_y"));
-                    tools.Add(Tool("set_window_bounds", "Move or resize a top-level window using Windows desktop pixel coordinates, including negative coordinates on other displays. Supply at least one field. Omitted fields use the current restored bounds. Returns the actual bounds and a fresh state_id.",
+                    tools.Add(Tool("set_window_bounds", "Move or resize a top-level window using desktop pixel coordinates. Supply at least one field. Restoring a minimized or maximized window requires explicit foreground mode. Returns the actual bounds and a fresh state_id.",
                         placement, "window_id"));
                 }
             }
@@ -201,6 +205,7 @@ namespace YTray.Core.SystemControl
                 _activeOperation = timing.Operation;
                 EnterOperation(timing, IsRunning ? "target" : "prepare");
                 if (name == "open_folder") {
+                    if (!UseForeground(arguments)) return CompleteOperation(timing, ForegroundRequired("打开文件夹").Result());
                     var inputAt = timing.Clock.ElapsedMilliseconds;
                     try {
                         var path = (string)arguments["path"]!;
@@ -240,6 +245,17 @@ namespace YTray.Core.SystemControl
 
         private static bool CanOpenFolder(ControlSessionOptions grant) =>
             !grant.ReadOnly && grant.AllowForeground && !UsesResourceManifest(grant);
+
+        private bool UseForeground(JObject arguments)
+        {
+            if ((string?)arguments["delivery_mode"] != "foreground") return false;
+            if (_grant is not { AllowForeground: true, ReadOnly: false })
+                throw new ControlException("ScopeDenied", "当前本机授权不允许前台操作。");
+            return true;
+        }
+
+        private static ControlException ForegroundRequired(string action) =>
+            new ControlException("ForegroundRequired", action + "需要显式指定 delivery_mode 为 foreground。");
 
         private void RequireFolderAccess(string generation)
         {
@@ -291,10 +307,11 @@ namespace YTray.Core.SystemControl
                     return ControlJson.Result(new JObject { ["windows"] = new JArray(windows.Select(w => { var item = WindowsApplicationControl.WindowJson(w); item["target_ref"] = w.Reference; return item; })), ["desktop_window_id"] = 0 });
                 }
                 var windowId = (long?)arguments["window_id"] ?? 0;
+                var foreground = UseForeground(arguments);
                 if (name == "get_window_state" && windowId == 0 && arguments["region"] != null)
                     throw new ControlException("InvalidRegion", "region 用于应用窗口，请提供 list_windows 返回的 window_id");
                 if (name == "launch_app") {
-                    if (_grant!.AllowForeground != true) throw new ControlException("BackgroundUnavailable", "启动应用需要前台操作模式");
+                    if (!foreground) throw ForegroundRequired("打开或切换到应用");
                     var app = await Task.Run(() => WindowsApplicationControl.Find((string)arguments["app"]!, CurrentWindows()), cancellation).ConfigureAwait(false);
                     RequirePublicGrant();
                     if (!AllowedApp(app.Path))
@@ -333,7 +350,7 @@ namespace YTray.Core.SystemControl
                     EnterOperation(timing, "readback");
                     var raw = target == null
                         ? await ObserveSimpleAsync(null, arguments, timing, cancellation).ConfigureAwait(false)
-                        : await ObserveWindowAsync(target, arguments, timing, cancellation).ConfigureAwait(false);
+                        : await ObserveWindowAsync(target, arguments, foreground, timing, cancellation).ConfigureAwait(false);
                     if (target?.IsOwned == true && (string?)raw["structuredContent"]?["error"]?["code"] is "PopupChanged" or "TargetChanged")
                         throw WindowsControlTarget.PopupChanged();
                     return await PublicStateAsync(raw,
@@ -341,7 +358,7 @@ namespace YTray.Core.SystemControl
                 }
                 if (name == "activate_window") {
                     if (target == null) throw new ControlException("InvalidArguments", "请选择应用窗口");
-                    if (_grant!.AllowForeground != true) throw new ControlException("BackgroundUnavailable", "当前模式不切换前台窗口");
+                    if (!foreground) throw ForegroundRequired("激活窗口");
                     EnterOperation(timing, "activate");
                     await WindowsApplicationControl.ActivateAsync(target, cancellation, RequirePublicGrant).ConfigureAwait(false);
                     actionCompleted = true;
@@ -353,7 +370,7 @@ namespace YTray.Core.SystemControl
                     EnterOperation(timing, "set_window_bounds");
                     var inputAt = timing.Clock.ElapsedMilliseconds;
                     var placement = await WindowsApplicationControl.SetBoundsAsync(target, (int?)arguments["x"], (int?)arguments["y"],
-                        (int?)arguments["width"], (int?)arguments["height"], cancellation, RequirePublicGrant, MarkPublicInput).ConfigureAwait(false);
+                        (int?)arguments["width"], (int?)arguments["height"], foreground, cancellation, RequirePublicGrant, MarkPublicInput).ConfigureAwait(false);
                     timing.Input = timing.Clock.ElapsedMilliseconds - inputAt;
                     var placed = await FinishSimpleAsync(ControlJson.Result(new JObject()), target, name, arguments, timing, cancellation).ConfigureAwait(false);
                     if (!placed.Value<bool>("isError") && placed["structuredContent"] is JObject state) {
@@ -367,7 +384,7 @@ namespace YTray.Core.SystemControl
                     }
                     return placed;
                 }
-                return await ActSimpleAsync(name, arguments, target, timing, cancellation).ConfigureAwait(false);
+                return await ActSimpleAsync(name, arguments, target, foreground, timing, cancellation).ConfigureAwait(false);
             } catch (Exception error) when (actionCompleted && cancellation.IsCancellationRequested && (error is ControlException || error is OperationCanceledException)) {
                 return ControlCancellation.Error("Completed").Result();
             } catch (ControlException error) {
@@ -528,11 +545,11 @@ namespace YTray.Core.SystemControl
                 state["structuredContent"]!["closed_window_id"] = popup.Handle.ToInt64();
             return state;
         }
-        private async Task<JObject> ObserveWindowAsync(WindowsControlTarget target, JObject options, ControlTiming timing, CancellationToken cancellation)
+        private async Task<JObject> ObserveWindowAsync(WindowsControlTarget target, JObject options, bool foreground, ControlTiming timing, CancellationToken cancellation)
         {
             var grant = _grant;
             var raw = await ObserveSimpleAsync(target, options, timing, cancellation, capture: WindowCaptureMode.NativeFirst).ConfigureAwait(false);
-            if (raw.Value<bool>("isError") || raw["structuredContent"] is not JObject state || state["screenshot_error"] == null
+            if (!foreground || raw.Value<bool>("isError") || raw["structuredContent"] is not JObject state || state["screenshot_error"] == null
                 || grant is not { AllowForeground: true, ReadOnly: false } || WindowsApplicationControl.IsForeground(target.Handle)
                 || target.IsOwned || target.IsCaptureRestricted || target.FindOwnedWindows(1).Count != 0) return raw;
 
@@ -545,9 +562,9 @@ namespace YTray.Core.SystemControl
                 state["screenshot_error"] = "后台未能取得可靠画面，Windows 也未能将窗口切到前台。";
                 return raw;
             } finally { timing.Activate += timing.Clock.ElapsedMilliseconds - activateAt; }
-            var foreground = await ObserveSimpleAsync(target, options, timing, cancellation, capture: WindowCaptureMode.ForegroundRetry).ConfigureAwait(false);
-            if (foreground["structuredContent"] is JObject foregroundState) foregroundState["foreground_for_capture"] = true;
-            return foreground;
+            var retried = await ObserveSimpleAsync(target, options, timing, cancellation, capture: WindowCaptureMode.ForegroundRetry).ConfigureAwait(false);
+            if (retried["structuredContent"] is JObject foregroundState) foregroundState["foreground_for_capture"] = true;
+            return retried;
         }
         private async Task<JObject> ObserveSimpleAsync(WindowsControlTarget? target, JObject? options, ControlTiming? timing, CancellationToken cancellation,
             bool inspection = false, WindowCaptureMode capture = WindowCaptureMode.Requested)
@@ -751,24 +768,28 @@ namespace YTray.Core.SystemControl
             } catch when (!cancellation.IsCancellationRequested) { }
             return new JObject { ["status"] = "unavailable", ["region_text_unavailable"] = region != null };
         }
-        private async Task<JObject> ActSimpleAsync(string name, JObject input, WindowsControlTarget? target, ControlTiming timing, CancellationToken cancellation)
+        private async Task<JObject> ActSimpleAsync(string name, JObject input, WindowsControlTarget? target, bool foreground, ControlTiming timing, CancellationToken cancellation)
         {
             if (name == "drag") {
+                if (!foreground) throw ForegroundRequired("拖拽");
                 if (target == null || target.IsOwned) throw new ControlException("InvalidArguments", "截图拖拽需要指定应用主窗口");
                 input = (JObject)input.DeepClone();
                 input["x"] = input["from_x"]!.DeepClone();
                 input["y"] = input["from_y"]!.DeepClone();
             }
             var preflightAt = timing.Clock.ElapsedMilliseconds;
-            var mode = (string?)input["delivery_mode"] ?? (_grant!.AllowForeground ? "foreground" : "background");
-            if (mode == "foreground" && _grant?.AllowForeground != true)
-                throw new ControlException("ScopeDenied", "当前授权不允许前台输入");
+            var mode = foreground ? "foreground" : "background";
             var replace = name == "type_text" && input["replace"]?.Value<bool>() == true;
             var submit = name == "type_text" && input["submit"]?.Value<bool>() == true;
             var inputMethod = (string?)input["input_method"];
             if (inputMethod == "window_message" && target == null)
                 throw new ControlException("InvalidArguments", "窗口字符消息需要应用窗口。");
-            if ((replace || submit) && mode != "foreground") throw new ControlException("InvalidArguments", "replace / submit 组合输入需要 foreground 模式");
+            if (!foreground) {
+                if (target == null) throw ForegroundRequired("主屏输入");
+                if (name == "press_key") throw ForegroundRequired("按键");
+                if (replace || submit) throw ForegroundRequired("组合文本输入");
+                if (inputMethod != null) throw ForegroundRequired("指定键盘输入方式");
+            }
 
             var reference = target?.Reference ?? "desktop_primary";
             Observation? previous;
@@ -778,7 +799,7 @@ namespace YTray.Core.SystemControl
             var verifyCapture = UsesScreenshotVerification(name, input, target);
             if (target?.IsOwned == true && name == "click" && coordinates) {
                 if (!verifyCapture) throw new ControlException("ScreenshotRequired", "点击弹层请提供弹层截图的 window_id、state_id 和像素坐标。");
-                if (mode != "foreground") throw new ControlException("ForegroundRequired", "点击弹层截图需要其窗口组处于前台。");
+                if (!foreground) throw ForegroundRequired("点击弹层截图");
             }
             bool MatchesWindow() => previous != null && previous.Generation == _generation
                 && (target == null || previous.Target != null && previous.Target.Bounds.Equals(target.Bounds));
@@ -798,9 +819,7 @@ namespace YTray.Core.SystemControl
             if (name == "click" && selected == null && !coordinates)
                 throw new ControlException("InvalidArguments", "请提供控件编号或截图坐标");
 
-            var preferNative = input["delivery_mode"] == null && mode == "foreground" && target != null && selected != null && !coordinates
-                && (name == "scroll" || name == "click" && ((string?)input["button"] ?? "left") == "left" && ((int?)input["count"] ?? 1) == 1);
-            if (boundState == null && mode == "foreground" && !preferNative && target != null && WindowsApplicationControl.IsMinimized(target.Handle)) {
+            if (boundState == null && foreground && target != null && WindowsApplicationControl.IsMinimized(target.Handle)) {
                 EnterOperation(timing, "activate");
                 await WindowsApplicationControl.ActivateAsync(target, cancellation, RequirePublicGrant).ConfigureAwait(false);
                 target = RegisterTarget(target.Handle.ToInt64());
@@ -871,7 +890,6 @@ namespace YTray.Core.SystemControl
                 if (targetRegion != null) compact["target_region"] = targetRegion.DeepClone();
                 if (verifyRegions is { Count: > 0 }) compact["verify_regions"] = verifyRegions.DeepClone();
             }
-            if (preferNative) compact["prefer_native_control"] = true;
             if (selected != null) compact["expected_control"] = new JObject {
                 ["role"] = selected["role"], ["label"] = selected["label"], ["automation_id"] = selected["automation_id"], ["frame"] = selected["frame"]
             };
