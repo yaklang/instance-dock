@@ -42,7 +42,7 @@ final class InstanceStore: NSObject, ObservableObject {
     private var thumbnailCapturesInFlight: Set<UUID> = []
     private var lastThumbnailAttempt: [UUID: Date] = [:]
     private var launchToken: UUID?
-    private var launchingInstanceID: UUID?
+    private(set) var launchingInstanceID: UUID?
     private var proxyCheckToken: UUID?
     private var yakitLaunchApprovals: [UUID: YakitLaunchApproval] = [:]
     private var mcpServer: MCPServer?
