@@ -70,6 +70,13 @@ namespace YTray.Core
                 var request = JObject.Parse(requestLine);
                 switch (request.Value<string>("action"))
                 {
+                    case "get_status":
+                        return JsonConvert.SerializeObject(new
+                        {
+                            ok = true,
+                            version = YTrayBuildInfo.Version,
+                            protocolVersion = 1,
+                        });
                     case "list_history":
                         return JsonConvert.SerializeObject(new
                         {

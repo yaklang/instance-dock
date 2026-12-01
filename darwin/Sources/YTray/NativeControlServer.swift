@@ -95,6 +95,12 @@ final class NativeControlServer {
     private func handle(_ request: [String: Any]) -> Data {
         guard let store else { return Self.failure("YTray 正在退出") }
         switch request["action"] as? String {
+        case "get_status":
+            return Self.encode([
+                "ok": true,
+                "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
+                "protocolVersion": 1,
+            ])
         case "list_history":
             let instances: [[String: Any]] = store.historyInstances
                 .sorted { $0.startedAt > $1.startedAt }
