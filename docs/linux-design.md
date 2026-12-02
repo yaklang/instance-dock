@@ -1,0 +1,394 @@
+# YTray Linux 版技术方案
+
+状态：定稿（MVP 实现以此为准）
+目标版本：0.3.5 + Linux 平台
+分支：`feat/platform/linux`（从 `origin/main` v0.3.5 切出）
+
+## 1. 目标与边界
+
+Linux 版对齐 macOS / Windows 的核心能力：
+
+- 多身份浏览器实例：独立 `--user-data-dir`、独立 HTTP 代理、调试端口自动选择、PID、浏览器版本、停止、截图/缩略图、历史恢复。
+- 本机 MCP 服务：`http://127.0.0.1:19222/mcp`，工具集与 macOS 一致。
+- 插件：安装本地 unpacked 插件或 ZIP，启动时加载并校验；代理认证插件按实例生成。
+- 开机启动：XDG autostart。
+- 应用内更新：检查 OSS `latest.json`，下载 AppImage 并校验 SHA-256 后原子替换；deb/rpm 安装提示用包管理器。
+- 电脑操作（computer use）：同时支持 X11 与 Wayland，运行时探测后端，可显式覆盖。
+
+不在本期：
+
+- 托管浏览器运行时下载（macOS 的 RuntimeInstaller 镜像）。Linux 只使用系统浏览器、自定义路径与 Chrome for Testing 目录。后续可加同一套 OSS 清单逻辑。
+- 托盘角标图标合成（macOS 用 NSWorkspace 图标叠加字母）。Linux 用窗口标题角标 + Chromium 自动生成主题色。
+- 与 Yakit 扩展的 Native Messaging 注册（需要 Yak 引擎路径与授权流程）。插件本体可安装和加载。
+
+约束：
+
+- 不修改 `darwin/` 与 `windows/` 的行为。
+- 只在本 worktree 提交，不 push。
+- 编译缓存与产物放 `/mnt/data`。
+
+## 2. 现状调研结论
+
+两端共享同一套产品语义，但实现独立：
+
+| 关注点 | macOS | Windows | Linux 复用方式 |
+| --- | --- | --- | --- |
+| UI | SwiftUI + AppKit，管理台 + 托盘 + Edge Dock | WPF + WinForms，管理台 + 托盘 | GTK4 + libadwaita，管理台 + StatusNotifierItem 托盘 |
+| 状态 | `~/Library/Application Support/YTray/state.json` (0600) | `%LOCALAPPDATA%\YTray\state.json` (ACL) | `$XDG_DATA_HOME/ytray/state.json` (0600) |
+| 启动参数 | `BrowserLauncher.BuildArguments` | 同语义 C# 实现 | 逐项对齐，见 §6 |
+| 调试端口 | 从 1024 起探测可用端口 | 同上 | 同上 |
+| 缩略图 | CDP `Page.captureScreenshot`，12 秒刷新 | 同上 | 同上 |
+| 插件 | 解压到 `Plugins/<name>/<version>`，CDP `Extensions.loadUnpacked` | 同上 | 同上 |
+| 代理认证 | 生成 MV3 `webRequestAuthProvider` 插件 | 同上 | 同上 |
+| MCP | 5 个工具，127.0.0.1:19222 | 同上 | 协议、工具名、参数完全一致 |
+| 开机启动 | SMAppService / LaunchAgent | 注册表 Run + 启动快捷方式 | XDG autostart `.desktop` |
+| 更新 | Sparkle + Ed25519 | WinSparkle + Ed25519 | `latest.json` + SHA-256 + AppImage 原子替换 |
+| 电脑操作 | Accessibility + ScreenCaptureKit | UI Automation + Win32 | X11 / Wayland 双后端 |
+
+### 2.1 现场探测（2026-12-03）
+
+两台机器实际环境与任务描述有一处差异：当前 worktree 所在机器 hostname 是 `ryzen`，`archmini` 是 `192.168.5.17`（可 ssh）。以实测为准：
+
+| 项 | ryzen（本机） | archmini（ssh） |
+| --- | --- | --- |
+| 图形会话 | X11，`Xorg :0` + openbox，3840x2160 | Wayland，GNOME Shell 51.1，`wayland-0` + Xwayland `:0` |
+| SSH 下环境变量 | `XDG_SESSION_TYPE=tty`，`DISPLAY` 为空 | 同左，需手动补 `XDG_RUNTIME_DIR` / `WAYLAND_DISPLAY` / `DBUS_SESSION_BUS_ADDRESS` |
+| X11 访问 | `DISPLAY=:0 xprop -root _NET_CLIENT_LIST` 可用，无需 XAUTHORITY | Xwayland 可用，需 `XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.*` |
+| 屏幕截图 | XGetImage 可行（X11） | portal `Screenshot` v2 非交互成功：`code=0 uri=file:///home/wlz/Pictures/Screenshot-37.png` |
+| 窗口枚举 | EWMH `_NET_CLIENT_LIST` | `org.gnome.Shell.Introspect.GetWindows` → `AccessDenied`；AT-SPI 可枚举（Sublime Text、Nautilus、CopyQ 等） |
+| 输入注入 | `/dev/uinput` 存在，用户在 `input` 组；无 ydotool | `ydotool` + `ydotoold` 可用；`/dev/uinput` 0666 + ACL；用户在 `input` 组 |
+| 浏览器 | 无系统 Chrome；Chrome for Testing 145.0.7632.6（Playwright 缓存） | `google-chrome-stable` + Playwright chromium-1234 |
+| 其它 | 无 xdotool/grim/scrot | 无 grim/slurp；有 gnome-screenshot（Shell 接口被拒） |
+
+结论：
+
+- X11 后端在 ryzen 验证，Wayland 后端在 archmini 验证，一台机器各覆盖一种会话，满足验收矩阵。
+- GNOME Wayland 禁止 `org.gnome.Shell.Screenshot` 与 `Introspect.GetWindows`，所以 Wayland 必须走 portal + AT-SPI，不能假设 XWayland 一定在。
+- Wayland 输入走 uinput（自带实现）或 ydotool；两者都不依赖 XWayland。
+
+## 3. 技术选型
+
+结论：**Rust + GTK4 + libadwaita**，托盘用 StatusNotifierItem（`ksni`），不引入 Web 运行时。
+
+候选对比：
+
+| 方案 | 优点 | 缺点 | 结论 |
+| --- | --- | --- | --- |
+| Rust + GTK4/libadwaita | 原生外观；无 WebKit 依赖；二进制小；AppImage/deb/rpm 成熟；GTK4 4.10 在 Ubuntu 24.04 可用 | GTK 版本耦合；托盘需 SNI（GNOME 需扩展） | 采用 |
+| Rust + Tauri | 前端复用容易 | 依赖 WebKitGTK；AppImage 需打包 WebKit；内存占用高；与现有原生实现风格不一致 | 否 |
+| Qt6 + C++ | 原生、AppImage 友好 | 仓库无 C++ 基础设施；Qt6 在 CI 镜像需额外安装；开发效率低 | 否 |
+| Electron | UI 最快 | 100MB+；与两端「原生小包」定位冲突；托盘/更新复杂 | 否 |
+| Swift + GTK | 与 macOS 同语言 | SwiftUI 不可用；GTK Swift 绑定不成熟 | 否 |
+| Go + gotk4 | 单二进制 | cgo + GTK 绑定生成慢；生态弱于 gtk-rs | 否 |
+
+关键依赖（均已验证可获取）：
+
+- `gtk4 0.9`（features `v4_10`）、`libadwaita 0.7`（features `v1_4`）：兼容 Ubuntu 24.04。
+- `ksni 0.2`：StatusNotifierItem，纯 D-Bus，不依赖 libappindicator。
+- `x11rb 0.13`（`xtest`、`randr`）：X11 输入、截图、窗口枚举。
+- `zbus 5`（`blocking`）：xdg-desktop-portal 与 AT-SPI。
+- `tungstenite 0.27`：CDP WebSocket。
+- `ureq 3`：CDP HTTP 端点与更新检查。
+- `zip 4`、`sha2`：插件安装与校验。
+- `image 0.25`（`png`）：X11 截图编码。
+
+UI 线程模型：GTK 主线程负责界面；浏览器启动、缩略图、MCP、桌面操作都在工作线程，通过 `glib::MainContext::channel`/`idle_add` 回到 UI。共享状态用 `Arc<Mutex<Engine>>`，锁内不做阻塞等待。
+
+## 4. 目录结构
+
+```text
+linux/
+  Cargo.toml                 # 单 crate，lib + bin；gui feature 控制 GTK 依赖
+  src/
+    lib.rs                   # 对外导出
+    paths.rs                 # XDG 路径、目录创建、0600
+    models.rs                # 与 macOS 对齐的数据模型
+    state.rs                 # state.json 原子读写
+    engine.rs                # 实例生命周期、历史、缩略图调度
+    runtime.rs               # 浏览器发现、版本读取、自定义路径
+    launcher.rs              # 参数构造、端口选择、进程启动/停止
+    proxy_auth.rs            # 每实例代理认证扩展
+    extensions.rs            # 插件安装、Chromium ID、CDP loadUnpacked
+    cdp.rs                   # /json/* + WebSocket 客户端
+    screenshot.rs            # 全页截图与缩略图
+    mcp.rs                   # MCP HTTP/JSON-RPC 服务
+    autostart.rs             # XDG autostart
+    update.rs                # latest.json + AppImage 替换
+    desktop/
+      mod.rs                 # 探测、trait、坐标换算
+      x11.rs                 # XTest / XGetImage / EWMH
+      wayland.rs             # uinput / portal / AT-SPI
+      uinput.rs              # /dev/uinput 虚拟键鼠
+      portal.rs              # Screenshot portal
+      atspi.rs               # 窗口枚举
+    bin/ytray.rs             # GTK4 入口
+    ui/
+      mod.rs                 # 主窗口、列表、创建对话框、设置
+      tray.rs                # StatusNotifierItem
+  packaging/
+    io.yaklang.ytray.desktop
+    io.yaklang.ytray.metainfo.xml
+    icons/ytray.svg
+    build-deb.sh
+    build-rpm.sh
+    build-appimage.sh
+  tests/                     # 需要真实浏览器的集成测试（ignored by default）
+```
+
+## 5. 数据与存储
+
+- 数据目录：`$YTRAY_DATA_DIR` > `$XDG_DATA_HOME/ytray` > `~/.local/share/ytray`。开发构建（`YTRAY_DEV=1`）用 `ytray-dev`。
+- `state.json`：`runtimes`、`plugins`、`proxy_presets`、`settings`、`instances`、`mcp`、`computer_use`。写入走 `state.json.tmp` + rename，权限 0600。
+- `Profiles/Inst<BADGE>/<uuid>/`：每个实例的 `--user-data-dir`。
+- `Plugins/<name>/<version>/`：托管插件；`Plugins/local/<hash>/`：用户添加的插件。
+- `ProxyAuth/<uuid>/`：代理认证扩展。
+- `Screenshots/<uuid>/`：手动截图；`Thumbnails/<uuid>.jpg`：缩略图。
+- `Logs/<uuid>.log`：浏览器 stdout/stderr。
+
+## 6. 实例管理映射
+
+### 6.1 启动参数
+
+与 `darwin/Sources/YTray/BrowserLauncher.swift`、`windows/src/Core/BrowserLauncher.cs` 对齐：
+
+```text
+--user-data-dir=<profile>
+--remote-debugging-address=127.0.0.1
+--remote-debugging-port=<port>
+--remote-allow-origins=http://127.0.0.1:<port>
+--no-first-run
+--no-default-browser-check
+--hide-crash-restore-bubble
+[--proxy-server=<scheme>://<host>:<port>]
+[--restore-last-session]
+[--install-autogenerated-theme=r,g,b]      # 仅新 profile，按角标取色
+[--load-extension=<p1,p2,...>]
+[--disable-extensions-except=<p1,p2,...>]
+<home_url>
+```
+
+用户自定义参数逐行追加，只接受 `--` 前缀，拒绝覆盖隔离/代理/调试的保留前缀（与 macOS `blockedCustomPrefixes` 相同）。
+
+启动流程：
+
+1. 规范角标（1–2 个 A–Z），决定 profile 路径。
+2. 从 `max(1024, settings.debug_port)` 递增，绑定 `127.0.0.1` 测试可用性。
+3. 有代理账号时生成 `ProxyAuth/<uuid>` 扩展。
+4. 拼参数，`setsid` 启动，stdout/stderr 重定向到 `Logs/<uuid>.log`。
+5. 轮询 `http://127.0.0.1:<port>/json/version` 最多 10 秒，成功则标记 running。
+6. 有插件时走 CDP `Extensions.loadUnpacked`，chromium/edge 旧版本保留命令行加载。
+7. 启动失败：终止进程、删除本次 profile（历史恢复除外）、写诊断日志。
+
+### 6.2 PID 与停止
+
+- PID 取直接子进程；`/proc/<pid>` 存在且 `/proc/<pid>/stat` 状态非 `Z` 视为运行。
+- 停止：`SIGTERM`，等 3 秒，仍存活则 `SIGKILL`；标记 `stopped`，保留历史与 profile。
+- 启动时对历史记录做一次进程探活，状态与 `/proc` 不一致则纠正。
+
+### 6.3 代理
+
+- 代理地址解析支持 `http://host:port`、`https://host:port`、`host:port`、`user:pass@host:port`。
+- 无账号：只用 `--proxy-server`。
+- 有账号：`--proxy-server` + 实例专属 MV3 扩展，在 `onAuthRequired` 里只对匹配 host/port 的代理挑战应答一次；失败第二次 `cancel`。
+- 代理连通性检查：对预设目标发 `CONNECT`（HTTPS）或 `GET`（HTTP），5 秒超时，结果进 UI；不阻塞启动。
+
+### 6.4 截图与缩略图
+
+- 页面列表：`GET /json/list`，优先 `type=page` 且 URL 非 `about:blank` 的可见目标。
+- 标题：CDP `Runtime.evaluate` 读 `document.title`、`location.href`。
+- 截图：`Page.captureScreenshot`，`format=png`，`captureBeyondViewport=false`，`fromSurface=true`。
+- 缩略图：同接口 `format=jpeg`、`quality=68`，宽 480；运行中每 12 秒刷新一次，串行排队。
+- 手动截图存 `Screenshots/<uuid>/<timestamp>.png`，UI 可打开目录。
+
+### 6.5 历史恢复
+
+- 历史记录保留 `profile_path`、`dock_badge`、`start_url`、`last_page_url`、`settings`。
+- 恢复：复用原 profile，按原角标和新端口重启，带 `--restore-last-session`；成功后状态回 running。
+- 删除历史：只删记录；profile 目录保留，UI 提供“打开目录”。
+
+## 7. 插件
+
+- 安装来源：目录选择、ZIP 选择、`resources/bundled-extension/yakit-browser-agent.zip`（打包时放入）。
+- ZIP 校验：拒绝绝对路径、`..`、符号链接；解压后寻找 `manifest.json`（允许一层嵌套）。
+- 插件记录：`name`、`version`、`path`、`manifest_version`、`enabled`、`pin_to_toolbar`。
+- Chromium 扩展 ID：manifest 有 `key` 时用 base64 解码后的字节做 SHA-256；否则用规范路径字节。取前 16 字节，每字节高/低 4 位映射到 `a`–`p`。
+- 加载：Chrome/Edge 137+ 用 CDP `Extensions.loadUnpacked`（browser 目标），旧版本用命令行；CDP 不可用且版本未知时报错并停止实例，避免“看起来加载了”。
+- 托管插件升级：安装新版本后删除旧版本目录。
+
+## 8. MCP 服务
+
+- 监听 `127.0.0.1:19222`，仅 `POST /mcp`，`Content-Type: application/json`。
+- 校验 `Host` 必须是 `127.0.0.1[:19222]`/`localhost[:19222]`，`Origin` 只允许空或 `http://127.0.0.1[:19222]`/`http://localhost[:19222]`。
+- 协议版本：modern `2026-07-28`（`server/discover`、`resultType`、`ttlMs`）与 legacy `2025-11-25`/`2025-06-18`/`2025-03-26`。
+- 工具与 macOS 完全一致：
+  - `list_browser_runtimes`
+  - `list_browser_instances`（`include_history`）
+  - `open_browser_instance`（`instance_id` / `url` / `runtime_id` / `use_proxy`）
+  - `focus_browser_instance`
+  - `stop_browser_instance`
+- 返回：`content: [{type:"text", text:"<json>"}]`，`isError` 按需。
+- 电脑操作工具（设置里显式开启，默认关闭）：
+  - `desktop_status`：后端、会话、依赖、权限
+  - `desktop_list_windows`
+  - `desktop_get_state`（整屏截图，返回 PNG base64 + 缩放）
+  - `desktop_click`（x/y 为图像像素，可带 button/count）
+  - `desktop_type_text`
+  - `desktop_press_key`（key + modifiers）
+  - `desktop_scroll`
+  - `desktop_activate_window`
+- 安全：只监听回环；请求体上限 1 MiB；截图响应上限 8 MiB；桌面工具默认关闭，开启后仍只允许本机 Host/Origin。
+
+## 9. 电脑操作
+
+### 9.1 抽象
+
+```rust
+trait InputBackend {
+    fn move_to(&mut self, x: f64, y: f64) -> Result<()>;
+    fn click(&mut self, button: MouseButton, count: u32) -> Result<()>;
+    fn scroll(&mut self, dy: i32) -> Result<()>;
+    fn type_text(&mut self, text: &str) -> Result<()>;
+    fn press_key(&mut self, key: &str, modifiers: &[Modifier]) -> Result<()>;
+}
+
+trait ScreenBackend {
+    fn capture(&mut self, region: Option<Rect>) -> Result<Capture>; // PNG + 逻辑尺寸 + scale
+    fn windows(&mut self) -> Result<Vec<WindowInfo>>;
+    fn activate(&mut self, window_id: u64) -> Result<()>;
+}
+```
+
+`Capture` 同时返回 `pixel_width/pixel_height` 与 `logical_width/logical_height`，`scale = pixel/logical`。所有对外坐标统一用图像像素，后端内部换算成逻辑坐标。
+
+### 9.2 探测顺序
+
+1. 显式参数 `--input-backend=x11|wayland|uinput|ydotool`、`--screen-backend=x11|portal|auto`，或环境变量 `YTRAY_INPUT_BACKEND`、`YTRAY_SCREEN_BACKEND`。
+2. `WAYLAND_DISPLAY` 存在且 `$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` 是 socket → Wayland。
+3. `XDG_SESSION_TYPE=wayland` → Wayland。
+4. `DISPLAY` 存在且能连上 X server → X11。
+5. 都不满足 → 不可用，`desktop_status` 返回原因。
+
+Wayland 下如果 `DISPLAY` 也可用，只把它当 Xwayland 的补充（列 X 客户端窗口），不作为输入注入路径。
+
+### 9.3 X11 后端
+
+- 输入：XTest（`x11rb::protocol::xtest::fake_input`）。指针绝对定位、按键、滚轮（button 4/5）。
+- 截图：`GetImage` 根窗口，BGRX → RGBA → PNG。
+- 窗口：EWMH `_NET_CLIENT_LIST`、`_NET_ACTIVE_WINDOW`、`_NET_WM_NAME`、`_NET_WM_PID`、`WM_CLASS`，`translate_coordinates` 得到屏幕坐标。
+- 焦点：`_NET_ACTIVE_WINDOW` 客户端消息 + `MapWindow`/`RaiseWindow`。
+- 依赖：`DISPLAY`；不需要额外二进制。Xauthority 由环境继承。
+
+### 9.4 Wayland 后端
+
+- 输入：
+  - 首选自带 uinput 实现：创建虚拟键盘/鼠标（`/dev/uinput`），发送 `EV_KEY`/`EV_REL`/`EV_SYN`。需要写权限（`input` 组或 udev 规则）。
+  - 备选 `ydotool`（存在 `ydotoold` 时）。选择顺序：uinput 可用则 uinput；否则 ydotool；都不可用报错并给出配置命令。
+  - 绝对定位：Wayland 没有绝对指针注入。实现方式：先发足够大的负向相对位移把指针顶到 (0,0)，再发目标位移。依赖合成器在屏幕边缘 clamping。GNOME 下的定位精度尚未完成端到端验证（见 9.6）。
+- 截图：`org.freedesktop.portal.Screenshot.Screenshot(interactive=false)`，等 `org.freedesktop.portal.Request.Response`，取 `uri` 读 PNG。超时 10 秒。
+  - GNOME 51 实测非交互直接成功，无需授权弹窗；若桌面环境要求授权，portal 会弹一次系统对话框，用户允许后记住。文档写明这是交互步骤。
+  - 降级：`grim`（wlroots）、`spectacle -b`（KDE），都没有则报错。
+- 窗口枚举：AT-SPI。`org.a11y.Bus.GetAddress` → 连接 accessibility bus → root 子节点 → 应用 → frame，读 `Name`、`org.a11y.atspi.Component.GetExtents(0)`。这是 GNOME Wayland 下唯一可用的公开窗口枚举路径（`Introspect.GetWindows` 被拒，实测 `AccessDenied`）。
+  - 降级：Xwayland EWMH 只列 X 客户端窗口；`swaymsg -t get_tree`（wlroots）；都不行返回空列表 + 说明。
+- 焦点：GNOME 不允许外部抢焦点。`desktop_activate_window` 在 Wayland 下尽力：Xwayland 窗口用 `_NET_ACTIVE_WINDOW`，Wayland 原生窗口返回 `unsupported` 并说明。
+- 缩放：优先解析 `org.gnome.Mutter.DisplayConfig` 的逻辑显示器布局，得到逻辑宽高，再与 portal 截图的物理像素宽高相除。实测 archmini 双显示器：物理 6720x5120，逻辑 3360x2560，`scale=2.0`，`scale_source: "mutter-displayconfig"`。没有 Mutter 时退回 `YTRAY_SCREEN_SCALE`；仍无法确定则按 1.0 并标注 `scale_source: "assumed"`。
+
+### 9.5 权限与依赖
+
+| 后端 | 依赖 | 权限 | 失败提示 |
+| --- | --- | --- | --- |
+| X11 输入/截图 | X server | `DISPLAY`、必要时 `XAUTHORITY` | `无法连接 X server: ...` |
+| uinput | `/dev/uinput` | `input` 组或 udev 规则；内核 `uinput` 模块 | `没有 /dev/uinput 写权限：sudo usermod -aG input $USER` |
+| ydotool | `ydotoold` | 同 uinput | `ydotoold 未运行：systemctl --user enable --now ydotool` |
+| portal 截图 | xdg-desktop-portal + 后端实现 | 首次可能弹授权 | `portal 未响应：检查 xdg-desktop-portal-gnome` |
+| AT-SPI | at-spi2-core | 会话总线 | 返回空列表并说明 |
+
+### 9.6 验收矩阵
+
+| 机器 | 会话 | 输入 | 截图 | 窗口枚举 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| ryzen | X11 (:0 + openbox) | XTest | XGetImage | EWMH | 已验证（click/type/key/capture/list） |
+| archmini | Wayland (GNOME 51) | uinput / ydotool | portal | AT-SPI | 部分验证（设备/截图/枚举通过；点击/输入未验证） |
+| archmini | Xwayland（补充） | 不作为注入路径 | 只列 X 客户端窗口 | EWMH | 记录 |
+
+## 10. 开机启动
+
+- 写 `$XDG_CONFIG_HOME/autostart/io.yaklang.ytray.desktop`：
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=YTray
+Exec=/path/to/ytray --hidden
+X-GNOME-Autostart-enabled=true
+```
+
+- 关闭时删除该文件。状态以文件存在为准，不额外存布尔值。
+- AppImage 运行时 `Exec` 用 `$APPIMAGE` 绝对路径。
+
+## 11. 应用内更新
+
+- 清单：`https://aliyun-oss.yaklang.com/ytray/latest.json`（只读提示）。
+- 检查：启动 15 秒后一次，之后每 6 小时；只在正式构建（非 `YTRAY_DEV`）启用。
+- 展示：版本号、发布说明链接、下载大小。
+- 安装：
+  - AppImage：下载到同目录临时文件，校验 `sha256`，`chmod +x`，`rename` 原子替换，提示重启。
+  - deb/rpm：不自动替换，打开下载页并提示用包管理器。
+  - 其他：打开下载页。
+- 失败保留当前版本，不删除旧文件。
+
+## 12. 打包与 CI
+
+实际产物名：
+
+- `ytray_<version>_<arch>.deb`
+- `ytray-<version>-1.<arch>.rpm`
+- `YTray-<version>-<arch>.AppImage`
+
+- AppImage：`appimagetool` + AppDir；内含二进制、desktop、图标。GTK4/libadwaita 由系统提供（AppImage 不打包 GTK，避免与宿主主题冲突），文档写明最低版本。实测产物 4.2 MB，`--version` 正常。
+- deb：`dpkg-deb` 手工组装 `DEBIAN/control`，依赖 `libc6 (>= 2.39)`、`libgtk-4-1`、`libadwaita-1-0`。
+- rpm：`rpmbuild -bb`，`Requires: gtk4, libadwaita, glib2`。实测产物 3.0 MB，文件清单与依赖正确。
+- CI `.github/workflows/linux.yml`：ubuntu-24.04，安装 GTK4/libadwaita 与 X11 开发包，跑 `cargo fmt --check`、`cargo clippy --all-targets -D warnings`、`cargo test --no-default-features`，用 Xvfb + Chrome for Testing 跑集成测试，构建三种包、校验 desktop/metainfo 并上传 artifact。
+
+## 13. 测试计划
+
+单元测试（`cargo test --no-default-features`）：
+
+- 端口选择、参数构造、保留参数拒绝、角标规范化。
+- 代理地址解析、代理认证脚本生成。
+- Chromium 扩展 ID（路径 / key）。
+- ZIP 安装路径校验。
+- 状态读写、0600、原子替换。
+- MCP JSON-RPC：initialize、server/discover、tools/list、未知工具、Host/Origin 拒绝、参数校验。
+- 桌面探测：会话类型判定、覆盖参数优先级。
+- uinput 键位映射（字符 → keycode+shift）。
+
+集成测试（真实浏览器，`--ignored`）：
+
+- 启动 Chrome for Testing，检查 `/json/version`、`/json/list`、标题、PNG 截图与 PNG 缩略图。
+- `--proxy-server` 生效（本地回显代理）。
+- 停止后 `/proc` 消失，历史保留。
+- MCP 端到端：`curl` initialize → tools/list → open → list → stop。
+
+真实桌面测试：
+
+- ryzen X11：`desktop_status`、`list_windows`、`get_state`、`click`、`type_text`。
+- archmini Wayland：同上，输入用 uinput/ydotool，截图用 portal，窗口用 AT-SPI。
+
+### 9.7 实现校正（2026-12-03 实测）
+
+- uinput：只发 `UI_DEV_CREATE` 会返回 `EINVAL`。必须先用 `UI_DEV_SETUP`（`0x405c5503`）提交 `UinputSetup`，再 `UI_DEV_CREATE`。修复后 GNOME 下虚拟键盘/鼠标创建成功。
+- 键位：X11 后端除字符键外还支持命名修饰键 `super` / `meta` / `win` / `cmd`、`ctrl`、`alt`、`shift`。
+- 缩略图改为 PNG。部分最小安装缺少 gdk-pixbuf JPEG loader，GTK 无法显示 JPEG 缩略图。UI 用 `image` crate 解码后交给 `gdk::MemoryTexture`，不依赖 loader。
+- MCP `open_browser_instance` 改为非阻塞：立即返回 `launch_status: "starting"`，启动完成在后台线程执行，避免客户端等待浏览器冷启动超时。
+- 启动后等待页面 URL 非空（最多 8 秒），修复新实例首帧标题/URL 为空。
+- GUI 先启动 MCP 再刷新界面，避免状态栏长期显示“未运行”。新建实例对话框固定 620px 高度，否则字段被裁切。
+- 停止实例后启动 `ytray-reaper-<pid>` 线程 `wait()` 回收子进程，避免僵尸进程。
+- CLI 新增 `--add-runtime`、`--instances`、`--enable-computer-use`，用于自动化验收。
+- 实测：ryzen X11 的 click/type/key、截图、窗口枚举通过 CLI 与 MCP 验证；archmini Wayland 的会话探测、uinput 设备创建、portal 截图、AT-SPI 窗口枚举通过，点击/输入的端到端命中未完成验证（见 9.6）。
+
+## 14. 风险与后续
+
+- GTK 版本：Ubuntu 24.04 是 4.14 / libadwaita 1.5，功能按 4.10 / 1.4 写；更新系统按需升级。
+- GNOME 默认不显示 SNI 托盘，需要 AppIndicator 扩展；应用仍可通过主窗口使用。
+- Wayland 焦点与绝对坐标受合成器策略限制；已给出降级说明。
+- 托管浏览器下载、Native Messaging 注册、托盘角标图标、多显示器坐标换算为后续增量。
