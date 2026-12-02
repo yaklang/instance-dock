@@ -346,6 +346,7 @@ namespace YTray.Native
             if (foreground && target != null) target.Revalidate(requireGeometry: true);
             var watch = compact != null && target != null;
             string? verifiedCaret = null;
+            string? replacement = null;
             try {
                 if (observedBounds != null) {
                     var liveBounds = target == null ? System.Windows.Forms.Screen.PrimaryScreen!.Bounds : Bounds(WindowsControlTarget.ReadBounds(window));
@@ -392,12 +393,19 @@ namespace YTray.Native
                         var text = (string?)args["text"] ?? "";
                         var postCharacters = (string?)compact?["input_method"] == "window_message";
                         if (!foreground) {
+                            var replace = compact?["replace"]?.Value<bool>() == true;
                             if (postCharacters || element == null || !TryPattern<IValue>(element, 10002, out var value)
-                                || element.Current(30046) is not false || element.Current(30045) is not string currentText)
+                                || element.Current(30046) is not false || (replace && element.Current(30019) is true)
+                                || element.Current(30045) is not string currentText)
                                 throw new ControlException("BackgroundUnavailable", "后台输入需要可读、可写的文本控件。请选择输入框的控件编号，或显式指定 foreground。");
                             stage("type_text");
                             ControlCancellation.Check(cancellation);
-                            value!.SetValue(currentText + text); break;
+                            if (replace) {
+                                try { value!.SetValue(text); }
+                                catch (COMException) { throw UnverifiedReplacement(); }
+                                replacement = text;
+                            } else value!.SetValue(currentText + text);
+                            break;
                         }
                         if (compact != null) {
                             var failed = TypeIntoFocusedControl(window, element, text, compact, cancellation, postCharacters, stage);
@@ -443,7 +451,6 @@ namespace YTray.Native
                         WindowsNativeInput.Scroll(window, point.X, point.Y, direction, amount, foreground: true, cancellation); break;
                     default: throw new ControlException("UnknownTool", "不支持的原生操作：" + method);
                 }
-                feedback.Complete();
                 var outcome = new JObject { ["completed"] = true };
                 if (visualCaptureId != null) outcome["visual_verification"] = "matched";
                 if (verifiedCaret != null) outcome["visual_verification_caret"] = verifiedCaret;
@@ -454,11 +461,23 @@ namespace YTray.Native
                     outcome["_change_wait_ms"] = wait.ElapsedMilliseconds;
                     outcome["_state_waited"] = true;
                 }
+                if (replacement != null) {
+                    ControlCancellation.Check(cancellation, dispatched: true);
+                    try {
+                        if (!string.Equals(element!.Current(30045) as string, replacement, StringComparison.Ordinal))
+                            throw UnverifiedReplacement();
+                    } catch (COMException) { throw UnverifiedReplacement(); }
+                }
+                feedback.Complete();
                 return ControlJson.Result(outcome);
             } finally {
                 if (watch) _feedback.EndWindowWatch();
             }
         }
+
+        private static ControlException UnverifiedReplacement() =>
+            new ControlException("TextNotVerified", "未能确认后台替换后的文本，请重新观察控件再继续。", "Unknown");
+
         private Rectangle ValidateObservedElement(IElement element, JObject expected)
         {
             var cache = _automation.CreateCacheRequest();

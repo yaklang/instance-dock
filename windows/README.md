@@ -74,7 +74,7 @@ YTray 通过已注册的 Native Messaging Host 与扩展连接。工具按浏览
 
 观察和动作返回 Windows 原生控件、焦点和窗口列表。UI Automation 控件视图只提供容器或窗口标题栏时，在同一时间预算内再查原始视图。只有窗口框架时，`get_window_state` 标记 `layout_status:window_only` 并尝试直接从目标窗口取图。后台截图失败时返回 `screenshot_error` 和可取得的控件。显式选择前台且获得授权的观察请求可切换到目标主窗口重试，返回 `foreground_for_capture:true`。`include_screenshot:false` 仅读控件。需要自绘区域的画面时，可传 `include_screenshot:true`。截图坐标与同一回包的 `state_id` 一起使用。
 
-默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，并追加文字。`press_key`、`replace:true`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
+默认后台单击使用控件的调用、切换或选择能力，滚动使用控件的滚动能力。`type_text` 在后台通过 `element_index` 定位可读、可写的控件，默认追加文字。传入 `replace:true` 可替换整个值，传入空字符串可清空。YTray 会读回控件确认替换结果。结果无法确认时返回 `TextNotVerified`，此时先重新观察，再决定是否需要重试。`press_key`、`submit:true` 和 `input_method` 需要显式前台模式。前台默认使用 Unicode 键盘输入，兼容的窗口可选 `input_method:"window_message"` 并分步选择、输入、核对和提交。
 
 前台操作会收起 YTray 的置顶小组件。控制进程收到目标窗口的名称或值变化事件后读回状态，也会在短时间内未收到事件时读回。窗口标题在观察后从 HWND 重新读取，避免页面跳转后仍显示旧标题。组件退出、底层连接失效和桌面重新可用时自动恢复。
 

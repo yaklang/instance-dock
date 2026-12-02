@@ -130,6 +130,75 @@ namespace YTray.Tests
         }
 
         [TestMethod, TestCategory("ControlDesktop")]
+        public async Task FirstBackgroundClickAndTextReplacementPreserveForegroundAndPointer()
+        {
+            if (Environment.GetEnvironmentVariable("YTRAY_CONTROL_INTERACTIVE") != "1")
+                Assert.Inconclusive("Run the independent desktop fixture with -Interactive");
+            var executable = Environment.GetEnvironmentVariable("YTRAY_CONTROL_FIXTURE_EXE") ?? "";
+            Assert.IsTrue(File.Exists(executable), "Build the independent ControlFixture first");
+            var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "ytray-background-" + Guid.NewGuid().ToString("N"))).FullName;
+            var stateFile = Path.Combine(root, "fixture.json");
+            using var fixture = Process.Start(new ProcessStartInfo(executable, "\"" + stateFile + "\" --no-activate") {
+                UseShellExecute = false, CreateNoWindow = true
+            })!;
+            using var controller = new SystemControlController(root);
+            try {
+                var timer = Stopwatch.StartNew();
+                while (!File.Exists(stateFile) && !fixture.HasExited && timer.ElapsedMilliseconds < 10000)
+                    await Task.Delay(50);
+                Assert.IsTrue(File.Exists(stateFile), "Fixture did not open");
+                fixture.Refresh();
+                var window = fixture.MainWindowHandle;
+                Assert.AreNotEqual(IntPtr.Zero, window);
+                Assert.AreNotEqual(window, GetForegroundWindow(), "The test requires a background fixture");
+                await controller.StartAsync(new ControlSessionOptions {
+                    Executables = new[] { executable }, AllowDesktop = false, AllowForeground = false
+                });
+                Assert.IsTrue(controller.IsRunning, controller.LastError);
+                using var activity = new BackgroundActivity((uint)controller.WorkerProcessId!.Value, (uint)fixture.Id);
+                Assert.IsTrue(await activity.Started, "Could not monitor foreground and pointer");
+
+                async Task<JObject> Target(string pattern) {
+                    var observed = await controller.CallAsync("get_window_state", new JObject {
+                        ["window_id"] = window.ToInt64(), ["include_screenshot"] = false
+                    });
+                    AssertOkay(observed);
+                    var match = System.Text.RegularExpressions.Regex.Match(Text(observed), pattern);
+                    Assert.IsTrue(match.Success, Text(observed));
+                    return new JObject { ["window_id"] = window.ToInt64(), ["element_index"] = int.Parse(match.Groups[1].Value),
+                        ["state_id"] = observed["structuredContent"]!["state_id"], ["delivery_mode"] = "background" };
+                }
+                JObject ReadFixture() => JObject.Parse(File.ReadAllText(stateFile));
+                AssertOkay(await controller.CallAsync("click", await Target(@"\[(\d+)\] Button.*Increment")));
+                Assert.AreEqual(1, ReadFixture().Value<int>("count"));
+
+                async Task<JObject> WriteText(string text, bool replace, bool submit = false) {
+                    var arguments = await Target(@"\[(\d+)\] Edit.*Message");
+                    arguments["text"] = text;
+                    arguments["replace"] = replace;
+                    arguments["submit"] = submit;
+                    return await controller.CallAsync("type_text", arguments);
+                }
+                AssertOkay(await WriteText("原有内容", replace: false));
+                Assert.AreEqual("原有内容", ReadFixture().Value<string>("text"));
+                AssertOkay(await WriteText("替换成功 🚀", replace: true));
+                Assert.AreEqual("替换成功 🚀", ReadFixture().Value<string>("text"));
+                var denied = await WriteText("应保留原值", replace: true, submit: true);
+                Assert.AreEqual("ForegroundRequired", (string?)denied["structuredContent"]?["error"]?["code"]);
+                Assert.AreEqual("替换成功 🚀", ReadFixture().Value<string>("text"));
+                Assert.AreEqual(0, ReadFixture().Value<int>("submissions"));
+                AssertOkay(await WriteText("", replace: true));
+                Assert.AreEqual("", ReadFixture().Value<string>("text"));
+                await Task.Delay(150); // Observe feedback windows posted after the action response.
+                Assert.IsFalse(activity.Activated, "The fixture or control worker temporarily took the foreground");
+                Assert.IsFalse(activity.PointerMovedByAutomation, "Background input injected a pointer move or changed the pointer position without mouse input");
+            } finally {
+                controller.Stop();
+                if (!fixture.HasExited) { fixture.Kill(); fixture.WaitForExit(3000); }
+            }
+        }
+
+        [TestMethod, TestCategory("ControlDesktop")]
         public async Task LaunchActivateInputAndRecoveryReturnFreshStateWithoutClientSessions()
         {
             if (Environment.GetEnvironmentVariable("YTRAY_CONTROL_INTERACTIVE") != "1") Assert.Inconclusive("Run the independent desktop fixture with -Interactive");
@@ -289,6 +358,87 @@ namespace YTray.Tests
             Assert.AreEqual(image, ((JArray)result["content"]!).Any(c => (string?)c["type"] == "image"));
             foreach (var name in new[] { "session_id", "runtime_generation", "observation_id", "request_id", "deadline" }) Assert.IsNull(state[name]);
         }
+        private sealed class BackgroundActivity : IDisposable
+        {
+            private readonly Thread _thread;
+            private readonly ManualResetEventSlim _stop = new ManualResetEventSlim();
+            private readonly TaskCompletionSource<bool> _started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            private volatile bool _activated;
+            private volatile bool _pointerMoved;
+            private volatile bool _injectedMove;
+            private volatile bool _nonInjectedMove;
+            internal Task<bool> Started => _started.Task;
+            internal bool Activated => _activated;
+            // Absolute-position sampling also catches motion without a mouse event on a quiet desktop.
+            internal bool PointerMovedByAutomation => _injectedMove || (_pointerMoved && !_nonInjectedMove);
+
+            internal BackgroundActivity(uint worker, uint fixture)
+            {
+                _thread = new Thread(() => Watch(worker, fixture)) { IsBackground = true };
+                _thread.SetApartmentState(ApartmentState.STA);
+                _thread.Start();
+            }
+            private void Watch(uint worker, uint fixture)
+            {
+                const uint foregroundEvent = 3;
+                const int lowLevelMouse = 14;
+                const int mouseMove = 0x0200;
+                const uint injected = 1;
+                WinEventCallback callback = (hook, kind, window, item, child, thread, tick) => {
+                    GetWindowThreadProcessId(window, out var process);
+                    if (process == worker || process == fixture) _activated = true;
+                };
+                MouseHookCallback mouse = (code, message, data) => {
+                    if (code == 0 && message.ToInt64() == mouseMove) {
+                        var movement = Marshal.PtrToStructure<LowLevelMouseEvent>(data);
+                        if ((movement.Flags & injected) != 0) _injectedMove = true;
+                        else _nonInjectedMove = true;
+                    }
+                    return CallNextHookEx(IntPtr.Zero, code, message, data);
+                };
+                var foregroundHook = SetWinEventHook(foregroundEvent, foregroundEvent, IntPtr.Zero, callback, 0, 0, 0);
+                var mouseHook = SetWindowsHookEx(lowLevelMouse, mouse, GetModuleHandle(null), 0);
+                try {
+                    var hasPointer = GetCursorPos(out var initial);
+                    var monitored = foregroundHook != IntPtr.Zero && mouseHook != IntPtr.Zero && hasPointer;
+                    _started.SetResult(monitored);
+                    if (!monitored) return;
+                    do {
+                        System.Windows.Forms.Application.DoEvents();
+                        if (GetCursorPos(out var point) && (point.X != initial.X || point.Y != initial.Y))
+                            _pointerMoved = true;
+                    } while (!_stop.Wait(5));
+                } finally {
+                    if (mouseHook != IntPtr.Zero) UnhookWindowsHookEx(mouseHook);
+                    if (foregroundHook != IntPtr.Zero) UnhookWinEvent(foregroundHook);
+                    GC.KeepAlive(mouse);
+                    GC.KeepAlive(callback);
+                }
+            }
+            public void Dispose()
+            {
+                _stop.Set();
+                _thread.Join();
+                _stop.Dispose();
+            }
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LowLevelMouseEvent
+        {
+            internal WindowsAutomation.NativePoint Point;
+            internal uint MouseData, Flags, Time;
+            internal IntPtr ExtraInfo;
+        }
+        private delegate void WinEventCallback(IntPtr hook, uint kind, IntPtr window, int item, int child, uint thread, uint tick);
+        private delegate IntPtr MouseHookCallback(int code, IntPtr message, IntPtr data);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? name);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SetWindowsHookEx(int kind, MouseHookCallback callback, IntPtr module, uint thread);
+        [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+        [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventCallback callback, uint process, uint thread, uint flags);
+        [DllImport("user32.dll")] private static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out WindowsAutomation.NativePoint point);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     }
