@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 use crate::error::{IoContext, Result};
 use crate::paths;
@@ -11,7 +10,7 @@ Comment=多身份浏览器实例工作台
 Exec={exec}
 Icon=io.yaklang.ytray
 Terminal=false
-Categories=Network;WebBrowser;
+Categories=Network;
 X-GNOME-Autostart-enabled=true
 StartupNotify=false
 ";
@@ -70,31 +69,6 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     } else {
         disable()
     }
-}
-
-/// The `.desktop` file YTray ships for application menus. Kept next to the
-/// autostart file so packaging scripts and the app agree on one source.
-pub const APPLICATION_DESKTOP: &str = "[Desktop Entry]
-Type=Application
-Name=YTray
-GenericName=Browser Instance Workbench
-Comment=多身份浏览器实例工作台
-Exec=ytray %U
-Icon=io.yaklang.ytray
-Terminal=false
-Categories=Network;WebBrowser;
-StartupWMClass=io.yaklang.ytray
-";
-
-pub fn verify_autostart_file(path: &Path) -> Result<()> {
-    let contents = fs::read_to_string(path).ctx(path.to_path_buf())?;
-    if !contents.contains("[Desktop Entry]") || !contents.contains("Exec=") {
-        return Err(crate::YTrayError::Other(format!(
-            "{} 不是有效的 desktop entry",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
