@@ -257,7 +257,8 @@ test -w /dev/uinput && echo writable
 
 - 也可以改用 ydotool：安装并启动 `ydotoold`，确保 `YDOTOOL_SOCKET` 指向当前用户的 socket。
 - Wayland 截图第一次会弹出 portal 授权；之后授权按桌面环境策略复用。
-- Wayland 没有绝对指针协议。点击坐标按“大负位移贴边 + 相对位移”实现，多显示器与高缩放环境建议先用 `--desktop-capture` 校准。
+- Wayland 点击用 uinput 绝对指针设备，按逻辑桌面尺寸归一化；绝对坐标定位已实测。按钮与滚轮走独立的相对指针设备，避免 GNOME 丢弃绝对设备的按钮事件。
+- Wayland 文本按 US 键位发送。非 US 布局（例如 Colemak）或活动输入法会改变输出；测试前请切到 US 布局并关闭输入法拦截。
 - GNOME 不允许应用抢焦点，`desktop_activate_window` 对原生 Wayland 窗口返回 `unsupported`。
 
 诊断命令（不需要启动 GUI）：

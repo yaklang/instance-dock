@@ -282,9 +282,13 @@ Wayland 下如果 `DISPLAY` 也可用，只把它当 Xwayland 的补充（列 X 
 ### 9.4 Wayland 后端
 
 - 输入：
-  - 首选自带 uinput 实现：创建虚拟键盘/鼠标（`/dev/uinput`），发送 `EV_KEY`/`EV_REL`/`EV_SYN`。需要写权限（`input` 组或 udev 规则）。
+  - 首选自带 uinput 实现：创建虚拟键盘（`EV_KEY`）与指针。需要写权限（`input` 组或 udev 规则）。
+  - 绝对指针：单独创建带 `ABS_X`/`ABS_Y` 的 uinput 设备（范围 0–65535），按截图得到的逻辑桌面宽高归一化。libinput 直接映射到逻辑坐标，不经过指针加速。
+  - 按钮与滚轮：另建一个相对指针设备。GNOME 51 会转发绝对设备的 motion，但不转发按钮；实测绝对设备按下/松开均无 `wl_pointer.button`。混合设备后点击正常。
+  - 按下与松开间隔 40ms。同一帧内到达的松开会被 Mutter 丢弃，按钮停留在按下状态，后续所有按下被忽略。
+  - 绝对设备创建失败时回退“大负位移贴边 + 相对位移”，精度受指针加速影响。
   - 备选 `ydotool`（存在 `ydotoold` 时）。选择顺序：uinput 可用则 uinput；否则 ydotool；都不可用报错并给出配置命令。
-  - 绝对定位：Wayland 没有绝对指针注入。实现方式：先发足够大的负向相对位移把指针顶到 (0,0)，再发目标位移。依赖合成器在屏幕边缘 clamping。GNOME 下的定位精度尚未完成端到端验证（见 9.6）。
+  - 文本按 US 键位发送 keycode+shift。系统布局不是 US 时字符会变：archmini 的 `us+colemak` 实测 `wlfocus` 输出 `wtyclr`。活动输入法也会拦截并转换。当前需切到 US 布局或直通模式；布局感知映射列为后续。
 - 截图：`org.freedesktop.portal.Screenshot.Screenshot(interactive=false)`，等 `org.freedesktop.portal.Request.Response`，取 `uri` 读 PNG。超时 10 秒。
   - GNOME 51 实测非交互直接成功，无需授权弹窗；若桌面环境要求授权，portal 会弹一次系统对话框，用户允许后记住。文档写明这是交互步骤。
   - 降级：`grim`（wlroots）、`spectacle -b`（KDE），都没有则报错。
@@ -308,7 +312,7 @@ Wayland 下如果 `DISPLAY` 也可用，只把它当 Xwayland 的补充（列 X 
 | 机器 | 会话 | 输入 | 截图 | 窗口枚举 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | ryzen | X11 (:0 + openbox) | XTest | XGetImage | EWMH | 已验证（click/type/key/capture/list） |
-| archmini | Wayland (GNOME 51) | uinput / ydotool | portal | AT-SPI | 部分验证（设备/截图/枚举通过；点击/输入未验证） |
+| archmini | Wayland (GNOME 51) | uinput / ydotool | portal | AT-SPI | 已验证（绝对指针 click、US 布局 type；布局/输入法有限制） |
 | archmini | Xwayland（补充） | 不作为注入路径 | 只列 X 客户端窗口 | EWMH | 记录 |
 
 ## 10. 开机启动
@@ -389,11 +393,14 @@ X-GNOME-Autostart-enabled=true
 - `use_proxy=true` 且未配置代理预设时返回 `use_proxy requires a configured proxy preset`（与 macOS 的拒绝行为对齐），不再静默直连。
 - Wayland 下 Chrome 是否原生运行取决于发行版包装。archmini 的 Arch 包装自动加 `--ozone-platform=wayland`；YTray 本身不强制该参数，XWayland 路径仍可用。
 - GNOME 锁屏或显示器 DPMS Off 时，portal 截图返回全黑；测试前需唤醒屏幕。
-- 实测：ryzen X11 的 click/type/key、截图、窗口枚举通过 CLI 与 MCP 验证；archmini Wayland 的会话探测、uinput 设备创建、portal 截图、AT-SPI 窗口枚举通过，点击/输入的端到端命中未完成验证（见 9.6）。
+- 实测：ryzen X11 的 click/type/key、截图、窗口枚举通过 CLI 与 MCP 验证；archmini Wayland 的绝对指针点击与 US 布局文本输入通过（点击落点与红色标记像素一致，`wayland42` 逐字符出现在测试窗口）。`us+colemak` 下文本按物理键位输出，属已知限制。
+- AT-SPI `Component.GetExtents(Screen)` 在 Wayland 下对原生窗口返回 `x=0, y=0`，只保留宽高与标题。点击必须用截图坐标，不能按窗口位置推算。
+- 绝对指针依赖截图得到的逻辑尺寸；MCP 的 `desktop_click` 会先截图再归一化，启动后第一次点击因此多一次 portal 调用。
 
 ## 14. 风险与后续
 
 - GTK 版本：Ubuntu 24.04 是 4.14 / libadwaita 1.5，功能按 4.10 / 1.4 写；更新系统按需升级。
 - GNOME 默认不显示 SNI 托盘，需要 AppIndicator 扩展；应用仍可通过主窗口使用。
-- Wayland 焦点与绝对坐标受合成器策略限制；已给出降级说明。
+- Wayland 焦点受合成器策略限制；绝对坐标已用 uinput 绝对设备解决。
+- Wayland 文本注入按 US 键位发送，非 US 布局与输入法会改变字符。需要布局感知映射或剪贴板粘贴后才能通用。
 - 托管浏览器下载、Native Messaging 注册、托盘角标图标、多显示器坐标换算为后续增量。
