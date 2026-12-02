@@ -227,6 +227,7 @@ linux/
   - `focus_browser_instance`
   - `stop_browser_instance`
 - 返回：`content: [{type:"text", text:"<json>"}]`，`isError` 按需。
+- `focus_browser_instance` 不要求开启电脑操作：聚焦属于浏览器控制。`use_proxy=true` 但没有代理预设时返回错误，不静默直连。
 - 电脑操作工具（设置里显式开启，默认关闭）：
   - `desktop_status`：后端、会话、依赖、权限
   - `desktop_list_windows`
@@ -384,6 +385,10 @@ X-GNOME-Autostart-enabled=true
 - GUI 先启动 MCP 再刷新界面，避免状态栏长期显示“未运行”。新建实例对话框固定 620px 高度，否则字段被裁切。
 - 停止实例后启动 `ytray-reaper-<pid>` 线程 `wait()` 回收子进程，避免僵尸进程。
 - CLI 新增 `--add-runtime`、`--instances`、`--enable-computer-use`，用于自动化验收。
+- `focus_browser_instance` 不再经过电脑操作开关；关闭电脑操作时仍可聚焦 X11 窗口（实测活动窗口切换）。
+- `use_proxy=true` 且未配置代理预设时返回 `use_proxy requires a configured proxy preset`（与 macOS 的拒绝行为对齐），不再静默直连。
+- Wayland 下 Chrome 是否原生运行取决于发行版包装。archmini 的 Arch 包装自动加 `--ozone-platform=wayland`；YTray 本身不强制该参数，XWayland 路径仍可用。
+- GNOME 锁屏或显示器 DPMS Off 时，portal 截图返回全黑；测试前需唤醒屏幕。
 - 实测：ryzen X11 的 click/type/key、截图、窗口枚举通过 CLI 与 MCP 验证；archmini Wayland 的会话探测、uinput 设备创建、portal 截图、AT-SPI 窗口枚举通过，点击/输入的端到端命中未完成验证（见 9.6）。
 
 ## 14. 风险与后续
