@@ -11,6 +11,8 @@ use crate::error::{Result, YTrayError};
 const UI_SET_EVBIT: libc::c_ulong = 0x4004_5564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x4004_5565;
 const UI_SET_RELBIT: libc::c_ulong = 0x4004_5566;
+const UI_SET_ABSBIT: libc::c_ulong = 0x4004_5567;
+const UI_ABS_SETUP: libc::c_ulong = 0x401c_5504;
 const UI_DEV_CREATE: libc::c_ulong = 0x0000_5501;
 const UI_DEV_DESTROY: libc::c_ulong = 0x0000_5502;
 // _IOW('U', 100, struct uinput_setup): 8-byte input_id + 80-byte name + 4-byte ff.
@@ -32,6 +34,22 @@ struct UinputSetup {
 }
 
 #[repr(C)]
+struct InputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+#[repr(C)]
+struct UinputAbsSetup {
+    code: u16,
+    absinfo: InputAbsInfo,
+}
+
+#[repr(C)]
 struct InputEvent {
     time: libc::timeval,
     type_: u16,
@@ -42,10 +60,20 @@ struct InputEvent {
 pub struct UinputDevice {
     file: File,
     name: &'static str,
+    pressed: Vec<u16>,
 }
 
 impl Drop for UinputDevice {
     fn drop(&mut self) {
+        // The compositor can keep a button logically down if the device
+        // disappears before the matching release. Flush releases first.
+        for code in self.pressed.clone() {
+            self.emit(keymap::EV_KEY, code, 0);
+        }
+        if !self.pressed.is_empty() {
+            self.sync();
+            std::thread::sleep(Duration::from_millis(20));
+        }
         unsafe {
             libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY as _, 0);
         }
@@ -78,6 +106,17 @@ pub fn uinput_available() -> std::result::Result<(), String> {
     }
 }
 
+fn ioctl_ptr<T>(file: &File, request: libc::c_ulong, value: &T, name: &str) -> Result<()> {
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), request as _, value as *const T) };
+    if result < 0 {
+        return Err(YTrayError::Desktop(format!(
+            "uinput {name} 设置失败：{}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
 fn create_device(name: &'static str, keys: &[u16], rels: &[u16]) -> Result<UinputDevice> {
     let file = OpenOptions::new()
         .write(true)
@@ -98,6 +137,10 @@ fn create_device(name: &'static str, keys: &[u16], rels: &[u16]) -> Result<Uinpu
     for rel in rels {
         ioctl_set(&file, UI_SET_RELBIT, *rel as u32, "RELBIT")?;
     }
+    finish_device(file, name)
+}
+
+fn finish_device(file: File, name: &'static str) -> Result<UinputDevice> {
     let mut setup = UinputSetup {
         id: UinputId {
             bustype: 0x03,   // BUS_USB
@@ -127,7 +170,11 @@ fn create_device(name: &'static str, keys: &[u16], rels: &[u16]) -> Result<Uinpu
     }
     // Give libinput/udev a moment to pick the device up.
     std::thread::sleep(Duration::from_millis(120));
-    Ok(UinputDevice { file, name })
+    Ok(UinputDevice {
+        file,
+        name,
+        pressed: Vec::new(),
+    })
 }
 
 impl UinputDevice {
@@ -146,6 +193,46 @@ impl UinputDevice {
                 keymap::REL_HWHEEL,
             ],
         )
+    }
+
+    /// Absolute pointer: Wayland compositors apply pointer acceleration to
+    /// relative motion, so a corner-warp plus relative walk overshoots. An
+    /// absolute axis device is mapped by libinput without acceleration.
+    pub fn pointer_absolute() -> Result<Self> {
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/uinput")
+            .map_err(|error| {
+                YTrayError::Desktop(format!(
+                    "/dev/uinput 无法打开：{error}（需要 input 组或 udev 规则）"
+                ))
+            })?;
+        ioctl_set(&file, UI_SET_EVBIT, keymap::EV_KEY as u32, "EV_KEY")?;
+        for key in [keymap::BTN_LEFT, keymap::BTN_RIGHT, keymap::BTN_MIDDLE] {
+            ioctl_set(&file, UI_SET_KEYBIT, key as u32, "KEYBIT")?;
+        }
+        ioctl_set(&file, UI_SET_EVBIT, keymap::EV_ABS as u32, "EV_ABS")?;
+        for code in [keymap::ABS_X, keymap::ABS_Y] {
+            ioctl_set(&file, UI_SET_ABSBIT, code as u32, "ABSBIT")?;
+            let setup = UinputAbsSetup {
+                code,
+                absinfo: InputAbsInfo {
+                    value: 0,
+                    minimum: 0,
+                    maximum: 65_535,
+                    fuzz: 0,
+                    flat: 0,
+                    resolution: 0,
+                },
+            };
+            ioctl_ptr(&file, UI_ABS_SETUP, &setup, "ABS_SETUP")?;
+        }
+        ioctl_set(&file, UI_SET_EVBIT, keymap::EV_REL as u32, "EV_REL")?;
+        for rel in [keymap::REL_WHEEL, keymap::REL_HWHEEL] {
+            ioctl_set(&file, UI_SET_RELBIT, rel as u32, "RELBIT")?;
+        }
+        finish_device(file, "ytray-pointer-abs")
     }
 
     fn emit(&mut self, type_: u16, code: u16, value: i32) {
@@ -173,6 +260,13 @@ impl UinputDevice {
     }
 
     pub fn key(&mut self, code: u16, pressed: bool) {
+        if pressed {
+            if !self.pressed.contains(&code) {
+                self.pressed.push(code);
+            }
+        } else {
+            self.pressed.retain(|candidate| *candidate != code);
+        }
         self.emit(keymap::EV_KEY, code, i32::from(pressed));
         self.sync();
     }
@@ -180,6 +274,13 @@ impl UinputDevice {
     pub fn tap(&mut self, code: u16) {
         self.key(code, true);
         self.key(code, false);
+    }
+
+    /// Absolute move for devices created with `pointer_absolute`.
+    pub fn move_absolute(&mut self, x: i32, y: i32) {
+        self.emit(keymap::EV_ABS, keymap::ABS_X, x.clamp(0, 65_535));
+        self.emit(keymap::EV_ABS, keymap::ABS_Y, y.clamp(0, 65_535));
+        self.sync();
     }
 
     /// Relative move. Callers use `move_to` for absolute positioning.
@@ -228,5 +329,11 @@ mod tests {
         if cfg!(target_pointer_width = "64") {
             assert_eq!(std::mem::size_of::<InputEvent>(), 24);
         }
+    }
+
+    #[test]
+    fn absolute_setup_matches_uapi_layout() {
+        assert_eq!(std::mem::size_of::<InputAbsInfo>(), 24);
+        assert_eq!(std::mem::size_of::<UinputAbsSetup>(), 28);
     }
 }

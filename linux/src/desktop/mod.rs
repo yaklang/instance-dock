@@ -61,6 +61,9 @@ pub struct Capture {
 
 pub trait InputBackend: Send {
     fn name(&self) -> &'static str;
+    /// Logical desktop bounds, used by absolute uinput pointers. Backends
+    /// without absolute positioning ignore this.
+    fn set_bounds(&mut self, _width: f64, _height: f64) {}
     fn move_to(&mut self, x: f64, y: f64) -> Result<()>;
     fn click(&mut self, button: MouseButton, count: u32) -> Result<()>;
     fn scroll(&mut self, dy: i32) -> Result<()>;
@@ -99,6 +102,8 @@ pub struct Desktop {
     pub warnings: Vec<String>,
     scale: f64,
     scale_source: String,
+    logical_width: u32,
+    logical_height: u32,
 }
 
 /// Resolve the display session. SSH sessions report `tty`, so fall back to
@@ -244,6 +249,8 @@ impl Desktop {
             warnings,
             scale,
             scale_source: "uninitialized".into(),
+            logical_width: 0,
+            logical_height: 0,
         }
     }
 
@@ -287,6 +294,8 @@ impl Desktop {
         let capture = screen.capture()?;
         self.scale = capture.scale.max(0.1);
         self.scale_source = capture.scale_source.clone();
+        self.logical_width = capture.logical_width;
+        self.logical_height = capture.logical_height;
         Ok(capture)
     }
 
@@ -350,6 +359,7 @@ impl Desktop {
             .input
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?;
+        input.set_bounds(self.logical_width as f64, self.logical_height as f64);
         input.move_to(logical_x, logical_y)?;
         std::thread::sleep(std::time::Duration::from_millis(60));
         input.click(button, count)
@@ -358,6 +368,12 @@ impl Desktop {
     pub fn move_to(&mut self, image_x: f64, image_y: f64) -> Result<()> {
         self.ensure_scale()?;
         let (logical_x, logical_y) = (image_x / self.scale, image_y / self.scale);
+        let width = self.logical_width as f64;
+        let height = self.logical_height as f64;
+        self.input
+            .as_mut()
+            .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?
+            .set_bounds(width, height);
         self.input
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?

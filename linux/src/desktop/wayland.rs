@@ -16,8 +16,15 @@ const WARP_STEP: i32 = 24;
 
 pub struct WaylandInput {
     keyboard: Option<UinputDevice>,
+    /// Absolute pointer used for motion; relative pointer if creation failed.
     pointer: Option<UinputDevice>,
+    /// Separate relative pointer for buttons and wheel. GNOME ignores button
+    /// events from an absolute uinput device, so motion and buttons use
+    /// different devices. Falls back to `pointer` when absent.
+    buttons: Option<UinputDevice>,
     use_ydotool: bool,
+    absolute_pointer: bool,
+    bounds: Option<(f64, f64)>,
 }
 
 impl WaylandInput {
@@ -31,7 +38,10 @@ impl WaylandInput {
             return Ok(Self {
                 keyboard: None,
                 pointer: None,
+                buttons: None,
                 use_ydotool: true,
+                absolute_pointer: false,
+                bounds: None,
             });
         }
         Self::detect()
@@ -40,12 +50,23 @@ impl WaylandInput {
     pub fn detect() -> Result<Self> {
         if uinput_available().is_ok() {
             let keyboard = UinputDevice::keyboard().ok();
-            let pointer = UinputDevice::pointer().ok();
+            let absolute = UinputDevice::pointer_absolute();
+            if let Err(error) = &absolute {
+                crate::logging::warn(&format!("uinput 绝对指针创建失败，回退相对指针：{error}"));
+            }
+            let relative = UinputDevice::pointer().ok();
+            let (pointer, buttons, absolute_pointer) = match absolute {
+                Ok(absolute) => (Some(absolute), relative, true),
+                Err(_) => (relative, None, false),
+            };
             if keyboard.is_some() && pointer.is_some() {
                 return Ok(Self {
                     keyboard,
                     pointer,
+                    buttons,
                     use_ydotool: false,
+                    absolute_pointer,
+                    bounds: None,
                 });
             }
             crate::logging::warn("uinput 设备创建失败，尝试 ydotool");
@@ -54,7 +75,10 @@ impl WaylandInput {
             return Ok(Self {
                 keyboard: None,
                 pointer: None,
+                buttons: None,
                 use_ydotool: true,
+                absolute_pointer: false,
+                bounds: None,
             });
         }
         Err(YTrayError::DesktopUnavailable(format!(
@@ -96,6 +120,23 @@ impl WaylandInput {
             None => Err(YTrayError::Desktop("uinput 指针不可用".into())),
         }
     }
+
+    fn with_buttons<F: FnOnce(&mut UinputDevice) -> Result<()>>(
+        &mut self,
+        action: F,
+    ) -> Result<()> {
+        match self.buttons.as_mut().or(self.pointer.as_mut()) {
+            Some(pointer) => action(pointer),
+            None => Err(YTrayError::Desktop("uinput 指针不可用".into())),
+        }
+    }
+}
+
+fn absolute_axis(value: f64, extent: f64) -> i32 {
+    if extent <= 0.0 {
+        return 0;
+    }
+    (value / extent * 65_535.0).round().clamp(0.0, 65_535.0) as i32
 }
 
 impl InputBackend for WaylandInput {
@@ -104,6 +145,12 @@ impl InputBackend for WaylandInput {
             "wayland-ydotool"
         } else {
             "wayland-uinput"
+        }
+    }
+
+    fn set_bounds(&mut self, width: f64, height: f64) {
+        if width > 0.0 && height > 0.0 {
+            self.bounds = Some((width, height));
         }
     }
 
@@ -120,6 +167,17 @@ impl InputBackend for WaylandInput {
             } else {
                 Err(YTrayError::Desktop("ydotool mousemove 失败".into()))
             };
+        }
+        if self.absolute_pointer {
+            let (width, height) = self
+                .bounds
+                .ok_or_else(|| YTrayError::Desktop("绝对指针缺少桌面逻辑尺寸，请先截图".into()))?;
+            let abs_x = absolute_axis(x, width);
+            let abs_y = absolute_axis(y, height);
+            return self.with_pointer(|pointer| {
+                pointer.move_absolute(abs_x, abs_y);
+                Ok(())
+            });
         }
         let target_x = x.round() as i32;
         let target_y = y.round() as i32;
@@ -164,13 +222,17 @@ impl InputBackend for WaylandInput {
             MouseButton::Right => keymap::BTN_RIGHT,
             MouseButton::Middle => keymap::BTN_MIDDLE,
         };
+        let hold = Duration::from_millis(40);
         for _ in 0..count.max(1) {
-            self.with_pointer(|pointer| {
+            self.with_buttons(|pointer| {
                 pointer.button(code, true);
+                // Mutter drops a release that arrives in the same frame as
+                // the press, leaving the button logically stuck down.
+                std::thread::sleep(hold);
                 pointer.button(code, false);
                 Ok(())
             })?;
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(hold);
         }
         Ok(())
     }
@@ -182,7 +244,7 @@ impl InputBackend for WaylandInput {
             ));
         }
         let amount = if dy == 0 { 1 } else { dy };
-        self.with_pointer(|pointer| {
+        self.with_buttons(|pointer| {
             // Negative wheel values scroll up in Linux input semantics.
             pointer.scroll(-amount);
             Ok(())
@@ -420,5 +482,20 @@ impl ScreenBackend for WaylandScreen {
 
     fn logical_size_hint(&mut self) -> Option<(u32, u32)> {
         self.logical_size().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_axis;
+
+    #[test]
+    fn absolute_axis_maps_to_uinput_range() {
+        assert_eq!(absolute_axis(0.0, 3360.0), 0);
+        assert_eq!(absolute_axis(1680.0, 3360.0), 32_768);
+        assert_eq!(absolute_axis(3360.0, 3360.0), 65_535);
+        assert_eq!(absolute_axis(-10.0, 3360.0), 0);
+        assert_eq!(absolute_axis(4000.0, 3360.0), 65_535);
+        assert_eq!(absolute_axis(10.0, 0.0), 0);
     }
 }
