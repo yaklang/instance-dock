@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.yaklang.ytray</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>YTray</name>
+  <summary>多身份浏览器实例工作台</summary>
+  <summary xml:lang="en">Multi-profile browser instance workbench</summary>
+
+  <description>
+    <p>
+      YTray 用独立用户目录、HTTP 代理和调试端口启动多个 Chrome/Chromium 实例。
+      每个实例保留自己的 Cookie、缓存、插件与登录状态。
+    </p>
+    <p>
+      内置 MCP 服务让本机 agent 列出运行时与实例，并打开、聚焦或停止浏览器实例。
+      Linux 版还提供可选的电脑操作工具，支持 X11 与 Wayland 会话。
+    </p>
+    <ul>
+      <li>实例隔离：独立 user-data-dir 与代理认证扩展</li>
+      <li>运行状态：PID、浏览器版本、调试端口、页面缩略图</li>
+      <li>历史恢复：按身份恢复用户目录、插件、角标与最近页面</li>
+      <li>XDG 开机启动与应用内更新检查</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.yaklang.ytray.desktop</launchable>
+  <url type="homepage">https://yaklang.io/ytray/</url>
+  <url type="bugtracker">https://github.com/yaklang/ytray/issues</url>
+  <developer id="io.yaklang">
+    <name>Yaklang</name>
+  </developer>
+
+  <provides>
+    <binary>ytray</binary>
+  </provides>
+
+  <categories>
+    <category>Network</category>
+  </categories>
+
+  <keywords>
+    <keyword>browser</keyword>
+    <keyword>profile</keyword>
+    <keyword>proxy</keyword>
+    <keyword>mcp</keyword>
+    <keyword>chromium</keyword>
+  </keywords>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>实例管理台</caption>
+      <image type="source">https://raw.githubusercontent.com/yaklang/ytray/main/docs/images/v0.1.0/ytray-manager-overview.png</image>
+    </screenshot>
+  </screenshots>
+
+  <releases>
+    <release version="0.3.5" date="2026-11-28">
+      <description>
+        <p>新增 Linux 平台版本。</p>
+      </description>
+    </release>
+  </releases>
+
+  <content_rating type="oars-1.1"/>
+</component>

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=YTray
+GenericName=Browser Instance Manager
+Comment=多身份浏览器实例工作台
+Comment[en]=Multi-profile browser instance workbench
+Exec=ytray
+Icon=io.yaklang.ytray
+Terminal=false
+Categories=Network;
+Keywords=browser;profile;proxy;mcp;chromium;
+StartupNotify=true
+StartupWMClass=ytray
+X-GNOME-UsesNotifications=true
