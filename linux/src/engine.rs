@@ -709,7 +709,15 @@ impl Engine {
         if instance.status != InstanceStatus::Running {
             return Err(crate::YTrayError::Other("实例未运行".into()));
         }
-        let desktop = self.desktop_mut()?;
+        // Focusing a browser window is part of browser control, not computer
+        // use. It must keep working while the desktop tools stay disabled.
+        if self.desktop.is_none() {
+            self.desktop = Some(crate::desktop::Desktop::detect(&self.state.computer_use));
+        }
+        let desktop = self
+            .desktop
+            .as_mut()
+            .ok_or_else(|| crate::YTrayError::DesktopUnavailable("桌面后端初始化失败".into()))?;
         desktop.activate_browser_instance(instance.process_id, &instance.dock_badge)
     }
 

@@ -888,6 +888,9 @@ fn open_browser(engine: &mut Engine, arguments: &Value, shared: &Arc<Mutex<Engin
         Some(Value::Bool(value)) => *value,
         Some(_) => return tool_error("use_proxy must be a boolean"),
     };
+    if use_proxy && engine.state.settings.proxy_server.trim().is_empty() {
+        return tool_error("use_proxy requires a configured proxy preset");
+    }
     let runtime_id = match arguments.get("runtime_id") {
         None => None,
         Some(Value::String(value)) => Some(value.clone()),
@@ -1038,6 +1041,25 @@ mod tests {
         );
         assert_eq!(body["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(body["result"]["serverInfo"]["name"], "ytray");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn use_proxy_without_preset_is_rejected() {
+        let (engine, dir) = test_engine("proxy");
+        let body = call(
+            "tools/call",
+            Some(json!({
+                "name": "open_browser_instance",
+                "arguments": { "use_proxy": true }
+            })),
+            &engine,
+        );
+        assert_eq!(body["result"]["isError"], true);
+        assert!(body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("proxy preset"));
         std::fs::remove_dir_all(dir).ok();
     }
 
