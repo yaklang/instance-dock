@@ -1,5 +1,12 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
+
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::message::Type;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::MatchRule;
 
 use crate::error::{Result, YTrayError};
 
@@ -8,38 +15,85 @@ use crate::error::{Result, YTrayError};
 /// GNOME 51 returns a `file://` URI without prompting for non-interactive
 /// captures. Desktops that require consent show one system dialog; the call
 /// blocks until the user answers or the timeout expires.
-pub struct PortalScreen {
-    runtime: tokio::runtime::Runtime,
-}
+pub struct PortalScreen;
 
 impl PortalScreen {
     pub fn new() -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                YTrayError::DesktopUnavailable(format!("无法创建 portal 运行时：{error}"))
-            })?;
-        Ok(Self { runtime })
+        Ok(Self)
     }
 
     pub fn capture(&self) -> Result<Vec<u8>> {
-        let uri = self.runtime.block_on(async {
-            let request = tokio::time::timeout(
-                Duration::from_secs(20),
-                ashpd::desktop::screenshot::Screenshot::request()
-                    .interactive(false)
-                    .send(),
-            )
-            .await
-            .map_err(|_| YTrayError::Desktop("portal 截图超时：可能正在等待授权".into()))?
-            .map_err(|error| YTrayError::Desktop(format!("portal 截图请求失败：{error}")))?;
-            let screenshot = request
-                .response()
-                .map_err(|error| YTrayError::Desktop(format!("portal 截图被拒绝：{error}")))?;
-            Ok::<_, YTrayError>(screenshot.uri().clone())
-        })?;
-        let path: PathBuf = uri
+        // zbus's blocking iterator has no timeout. Run the portal call on a
+        // worker so a silent portal cannot freeze the MCP request thread.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(capture_blocking());
+        });
+        match receiver.recv_timeout(Duration::from_secs(20)) {
+            Ok(result) => result,
+            Err(_) => Err(YTrayError::Desktop(
+                "portal 截图超时：可能正在等待授权".into(),
+            )),
+        }
+    }
+}
+
+fn capture_blocking() -> Result<Vec<u8>> {
+    let connection = Connection::session()
+        .map_err(|error| YTrayError::Desktop(format!("无法连接会话总线：{error}")))?;
+    let token = format!("ytray{}", uuid::Uuid::new_v4().simple());
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .interface("org.freedesktop.portal.Request")
+        .map_err(|error| YTrayError::Desktop(format!("portal 规则无效：{error}")))?
+        .member("Response")
+        .map_err(|error| YTrayError::Desktop(format!("portal 规则无效：{error}")))?
+        .path_namespace("/org/freedesktop/portal/desktop/request")
+        .map_err(|error| YTrayError::Desktop(format!("portal 规则无效：{error}")))?
+        .build();
+    let mut signals = MessageIterator::for_match_rule(rule, &connection, Some(16))
+        .map_err(|error| YTrayError::Desktop(format!("无法监听 portal 响应：{error}")))?;
+
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
+    options.insert("interactive", Value::from(false));
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Screenshot"),
+            "Screenshot",
+            &("", options),
+        )
+        .map_err(|error| YTrayError::Desktop(format!("portal 截图请求失败：{error}")))?;
+    let handle: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .map_err(|error| YTrayError::Desktop(format!("portal 返回句柄无效：{error}")))?;
+
+    loop {
+        let message = signals
+            .next()
+            .ok_or_else(|| YTrayError::Desktop("portal 响应流结束".into()))?
+            .map_err(|error| YTrayError::Desktop(format!("portal 响应读取失败：{error}")))?;
+        if message.header().path().map(|path| path.as_str()) != Some(handle.as_str()) {
+            continue;
+        }
+        let (code, results): (u32, HashMap<String, OwnedValue>) = message
+            .body()
+            .deserialize()
+            .map_err(|error| YTrayError::Desktop(format!("portal 响应无效：{error}")))?;
+        if code != 0 {
+            return Err(YTrayError::Desktop(format!(
+                "portal 截图被拒绝（响应码 {code}）"
+            )));
+        }
+        let uri = results
+            .get("uri")
+            .and_then(|value| String::try_from(value.try_clone().ok()?).ok())
+            .ok_or_else(|| YTrayError::Desktop("portal 响应缺少 uri".into()))?;
+        let path: PathBuf = url::Url::parse(&uri)
+            .map_err(|error| YTrayError::Desktop(format!("portal URI 无效：{error}")))?
             .to_file_path()
             .map_err(|_| YTrayError::Desktop(format!("portal 返回了非本地 URI：{uri}")))?;
         let data = std::fs::read(&path).map_err(|error| YTrayError::io(&path, error))?;
@@ -58,7 +112,7 @@ impl PortalScreen {
         {
             let _ = std::fs::remove_file(&path);
         }
-        Ok(data)
+        return Ok(data);
     }
 }
 

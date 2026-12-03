@@ -410,6 +410,14 @@ pub struct LaunchSettings {
     pub additional_flags: String,
     #[serde(default = "default_true")]
     pub colorize_browser_instances: bool,
+    #[serde(default = "default_true")]
+    pub restrict_webrtc: bool,
+    #[serde(default)]
+    pub ignore_certificate_errors: bool,
+    #[serde(default)]
+    pub disable_notifications: bool,
+    #[serde(default)]
+    pub use_test_type: bool,
     #[serde(default)]
     pub plugin_ids: Vec<Uuid>,
 }
@@ -424,7 +432,7 @@ impl Default for LaunchSettings {
             configuration_version: 1,
             default_runtime_id: None,
             profile_root: None,
-            home_url: "about:blank".into(),
+            home_url: "chrome://newtab".into(),
             debug_port: 9222,
             proxy_server: String::new(),
             proxy_username: String::new(),
@@ -432,6 +440,10 @@ impl Default for LaunchSettings {
             proxy_scheme: ProxyScheme::Http,
             additional_flags: String::new(),
             colorize_browser_instances: true,
+            restrict_webrtc: true,
+            ignore_certificate_errors: false,
+            disable_notifications: false,
+            use_test_type: false,
             plugin_ids: Vec::new(),
         }
     }

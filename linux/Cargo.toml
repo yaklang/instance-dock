@@ -18,11 +18,17 @@ required-features = ["gui"]
 
 [[bin]]
 name = "ytray"
+path = "src/bin/ytray_gpui.rs"
+required-features = ["gpui"]
+
+[[bin]]
+name = "ytray-gtk"
 path = "src/bin/ytray.rs"
 required-features = ["gui"]
 
 [features]
-default = ["gui"]
+default = ["gpui"]
+gpui = ["dep:gpui", "dep:ksni"]
 gui = ["dep:gtk4", "dep:libadwaita", "dep:ksni"]
 
 [dependencies]
@@ -45,12 +51,16 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 x11rb = { version = "0.13", features = ["xtest", "randr"] }
 zbus = { version = "5", features = ["blocking"] }
-ashpd = { version = "0.11", default-features = false, features = ["tokio"] }
-tokio = { version = "1", features = ["rt", "time"] }
 
 gtk4 = { version = "0.9", default-features = false, features = ["v4_10"], optional = true }
 libadwaita = { version = "0.7", default-features = false, features = ["v1_4"], optional = true }
 ksni = { version = "0.2", optional = true }
+gpui = { version = "0.2.2", optional = true }
+
+[patch.crates-io]
+# gpui 0.2.2 → zed-async-tar → xattr 0.2.3 在 Linux 用不存在的 libc::ENOATTR。
+# vendor/xattr 是 0.2.3 原样拷贝，只把 Linux 错误码映射到 ENODATA。
+xattr = { path = "vendor/xattr" }
 
 [profile.release]
 lto = "thin"

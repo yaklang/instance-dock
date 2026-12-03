@@ -146,6 +146,19 @@ pub fn build_arguments(
         arguments.push(format!("--disable-extensions-except={joined}"));
     }
 
+    if settings.restrict_webrtc {
+        arguments.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+    }
+    if settings.ignore_certificate_errors {
+        arguments.push("--ignore-certificate-errors".to_string());
+    }
+    if settings.disable_notifications {
+        arguments.push("--disable-notifications".to_string());
+    }
+    if settings.use_test_type {
+        arguments.push("--test-type".to_string());
+    }
+
     for line in settings.additional_flags.lines() {
         let flag = line.trim();
         if flag.is_empty() {

@@ -325,6 +325,29 @@ impl Engine {
             .collect()
     }
 
+    /// First free debug port at or above the configured base. Mirrors the
+    /// Windows quick-launch auto-avoid behaviour.
+    pub fn next_debug_port(&self) -> u16 {
+        use std::net::TcpListener;
+        let used: HashSet<u16> = self
+            .state
+            .instances
+            .iter()
+            .filter(|instance| instance.status == InstanceStatus::Running)
+            .map(|instance| instance.debug_port)
+            .collect();
+        let base = self.state.settings.debug_port.max(1024);
+        for port in base..=u16::MAX {
+            if used.contains(&port) {
+                continue;
+            }
+            if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+        base
+    }
+
     pub fn next_badge(&self) -> String {
         let used: HashSet<String> = self
             .state
@@ -462,11 +485,10 @@ impl Engine {
             &plan.arguments,
             &plan.log_path,
         )?;
-        let ordinal = self.state.instances.len() + 1;
         let name = restore_source
             .as_ref()
             .map(|instance| instance.name.clone())
-            .unwrap_or_else(|| format!("浏览器实例 {ordinal}"));
+            .unwrap_or_else(|| format!("YTray · {badge} 身份工作区"));
         let record = launcher::new_instance_record(
             &plan,
             settings,

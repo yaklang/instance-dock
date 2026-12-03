@@ -9,6 +9,8 @@ pub mod desktop;
 pub mod engine;
 pub mod error;
 pub mod extensions;
+#[cfg(feature = "gpui")]
+pub mod gpui_ui;
 pub mod launcher;
 pub mod logging;
 pub mod mcp;
