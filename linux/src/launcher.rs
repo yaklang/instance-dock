@@ -158,6 +158,15 @@ pub fn build_arguments(
     if settings.use_test_type {
         arguments.push("--test-type".to_string());
     }
+    if !settings.language.trim().is_empty() {
+        arguments.push(format!("--lang={}", settings.language.trim()));
+    }
+    if settings.viewport_width > 0 && settings.viewport_height > 0 {
+        arguments.push(format!(
+            "--window-size={},{}",
+            settings.viewport_width, settings.viewport_height
+        ));
+    }
 
     for line in settings.additional_flags.lines() {
         let flag = line.trim();
@@ -312,7 +321,54 @@ pub fn collect_extension_paths(
 
 /// Spawn the browser as its own session leader so that stopping YTray does not
 /// kill browsers, and browser process-group signals stay contained.
-pub fn spawn_browser(executable: &Path, arguments: &[String], log_path: &Path) -> Result<u32> {
+/// Chrome stores site permissions in `Default/Preferences`. Merge the
+/// template's choices into an existing file so unrelated preferences survive.
+fn write_template_permissions(profile: &Path, settings: &LaunchSettings) -> Result<()> {
+    if settings.template_name.trim().is_empty() {
+        return Ok(());
+    }
+    let path = profile.join("Default").join("Preferences");
+    let mut root: serde_json::Value = fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let value = |allow: bool| if allow { 1 } else { 2 };
+    let permissions = &settings.permissions;
+    let content = serde_json::json!({
+        "notifications": value(permissions.notifications),
+        "geolocation": value(permissions.geolocation),
+        "media_stream_camera": value(permissions.camera),
+        "media_stream_mic": value(permissions.microphone),
+        "clipboard": value(permissions.clipboard),
+    });
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    let object = root.as_object_mut().expect("object");
+    object
+        .entry("profile")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| crate::YTrayError::State("Preferences.profile 不是对象".into()))?
+        .insert("default_content_setting_values".into(), content);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ctx(parent.to_path_buf())?;
+    }
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&root).map_err(|error| {
+            crate::YTrayError::State(format!("Preferences 序列化失败：{error}"))
+        })?,
+    )
+    .ctx(path)
+}
+
+pub fn spawn_browser(
+    executable: &Path,
+    arguments: &[String],
+    log_path: &Path,
+    timezone: Option<&str>,
+) -> Result<u32> {
     if !is_executable_file(executable) {
         return Err(crate::YTrayError::InvalidExecutable(
             executable.display().to_string(),
@@ -336,6 +392,9 @@ pub fn spawn_browser(executable: &Path, arguments: &[String], log_path: &Path) -
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(error_log))
         .env("CHROME_WRAPPER", "ytray");
+    if let Some(timezone) = timezone.filter(|value| !value.trim().is_empty()) {
+        command.env("TZ", timezone.trim());
+    }
     unsafe {
         command.pre_exec(|| {
             // A new session detaches from YTray's controlling terminal and
@@ -419,6 +478,7 @@ pub fn prepare_plan(
         .map(|instance| instance.profile_path.clone())
         .unwrap_or_else(|| new_profile_path(settings, &badge, instance_id));
     fs::create_dir_all(&profile).ctx(profile.clone())?;
+    write_template_permissions(&profile, settings)?;
 
     let port = next_available_port(settings.debug_port)?;
     let endpoint = settings.proxy_endpoint()?;
@@ -553,6 +613,35 @@ mod tests {
         assert!(args.contains(&"--remote-debugging-port=9333".to_string()));
         assert!(args.contains(&"--remote-allow-origins=http://127.0.0.1:9333".to_string()));
         assert_eq!(args.last().unwrap(), "https://example.com/");
+    }
+
+    #[test]
+    fn template_sets_locale_and_window_size() {
+        let settings = LaunchSettings {
+            language: "ja-JP".into(),
+            viewport_width: 1440,
+            viewport_height: 900,
+            ..Default::default()
+        };
+        let args = build_arguments(
+            &settings,
+            Path::new("/tmp/profile"),
+            9333,
+            &[],
+            BrowserKind::Chrome,
+            "145.0.0",
+            false,
+            None,
+            Some("A"),
+            true,
+            &[],
+            None,
+            false,
+            LaunchMode::Quick,
+        )
+        .unwrap();
+        assert!(args.contains(&"--lang=ja-JP".to_string()));
+        assert!(args.contains(&"--window-size=1440,900".to_string()));
     }
 
     #[test]

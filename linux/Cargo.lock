@@ -7565,6 +7565,7 @@ dependencies = [
  "base64",
  "chrono",
  "dirs 6.0.0",
+ "flate2",
  "gpui",
  "gtk4",
  "image",
@@ -7582,6 +7583,7 @@ dependencies = [
  "url",
  "uuid",
  "x11rb",
+ "xkbcommon",
  "zbus",
  "zip",
 ]

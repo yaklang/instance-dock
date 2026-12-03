@@ -159,6 +159,44 @@ pub fn browser_socket(port: u16) -> Result<String> {
     Ok(address.to_string())
 }
 
+/// Raise a managed Chrome window. Page.bringToFront works on native Wayland
+/// where GNOME blocks external focus-stealing requests.
+pub fn bring_to_front(page: &Target) -> Result<()> {
+    let address = page
+        .web_socket_debugger_url
+        .as_deref()
+        .ok_or_else(|| YTrayError::DebugPortNotReady("页面缺少调试地址".into()))?;
+    let mut socket = CdpSocket::connect(address)?;
+    socket.call("Page.bringToFront", json!({}))?;
+    Ok(())
+}
+
+/// Window bounds in logical screen coordinates. Chrome reports these itself on
+/// native Wayland, where AT-SPI and EWMH cannot see the surface.
+pub fn window_bounds(page: &Target) -> Result<(f64, f64, f64, f64)> {
+    let address = page
+        .web_socket_debugger_url
+        .as_deref()
+        .ok_or_else(|| YTrayError::DebugPortNotReady("页面缺少调试地址".into()))?;
+    let mut socket = CdpSocket::connect(address)?;
+    let value = socket.call("Browser.getWindowForTarget", json!({ "targetId": page.id }))?;
+    let bounds = value
+        .get("bounds")
+        .ok_or_else(|| YTrayError::DebugPortNotReady("窗口缺少边界".into()))?;
+    let number = |key: &str| bounds.get(key).and_then(Value::as_f64);
+    match (
+        number("left"),
+        number("top"),
+        number("width"),
+        number("height"),
+    ) {
+        (Some(left), Some(top), Some(width), Some(height)) if width > 0.0 && height > 0.0 => {
+            Ok((left, top, width, height))
+        }
+        _ => Err(YTrayError::DebugPortNotReady("窗口边界无效".into())),
+    }
+}
+
 pub fn evaluate(page: &Target, expression: &str) -> Result<Value> {
     let address = page
         .web_socket_debugger_url

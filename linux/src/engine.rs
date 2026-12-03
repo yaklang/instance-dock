@@ -112,6 +112,51 @@ impl Engine {
         &self.state.plugins
     }
 
+    pub fn templates(&self) -> &[crate::models::BrowserTemplate] {
+        &self.state.templates
+    }
+
+    pub fn save_template(&mut self, template: crate::models::BrowserTemplate) -> Result<()> {
+        if template.name.trim().is_empty() {
+            return Err(crate::YTrayError::Other("模板名称不能为空".into()));
+        }
+        if let Some(existing) = self
+            .state
+            .templates
+            .iter_mut()
+            .find(|candidate| candidate.id == template.id)
+        {
+            *existing = template;
+        } else {
+            self.state.templates.push(template);
+        }
+        self.save()
+    }
+
+    pub fn delete_template(&mut self, id: Uuid) -> Result<()> {
+        self.state.templates.retain(|template| template.id != id);
+        self.save()
+    }
+
+    /// Copy a template into the default launch settings. Browsers launched
+    /// afterwards inherit its locale, timezone, window size and permissions.
+    pub fn apply_template(&mut self, id: Uuid) -> Result<()> {
+        let template = self
+            .state
+            .templates
+            .iter()
+            .find(|template| template.id == id)
+            .cloned()
+            .ok_or_else(|| crate::YTrayError::Other("模板不存在".into()))?;
+        self.state.settings.template_name = template.name;
+        self.state.settings.language = template.language;
+        self.state.settings.timezone = template.timezone;
+        self.state.settings.viewport_width = template.viewport_width;
+        self.state.settings.viewport_height = template.viewport_height;
+        self.state.settings.permissions = template.permissions;
+        self.save()
+    }
+
     pub fn instances(&self) -> &[BrowserInstance] {
         &self.state.instances
     }
@@ -484,6 +529,7 @@ impl Engine {
             &plan.runtime.executable_path,
             &plan.arguments,
             &plan.log_path,
+            Some(settings.timezone.as_str()),
         )?;
         let name = restore_source
             .as_ref()
@@ -731,6 +777,18 @@ impl Engine {
         if instance.status != InstanceStatus::Running {
             return Err(crate::YTrayError::Other("实例未运行".into()));
         }
+        // Managed Chrome is a native Wayland surface on GNOME. AT-SPI and
+        // EWMH cannot see or raise it, so ask Chrome itself through CDP first.
+        let page = crate::cdp::preferred_page(instance.debug_port).ok();
+        let cdp_bounds = page.as_ref().and_then(|page| {
+            let bounds = crate::cdp::window_bounds(page).ok();
+            if crate::cdp::bring_to_front(page).is_ok() {
+                bounds
+            } else {
+                None
+            }
+        });
+        let cdp_focused = page.is_some() && cdp_bounds.is_some();
         // Focusing a browser window is part of browser control, not computer
         // use. It must keep working while the desktop tools stay disabled.
         if self.desktop.is_none() {
@@ -740,6 +798,18 @@ impl Engine {
             .desktop
             .as_mut()
             .ok_or_else(|| crate::YTrayError::DesktopUnavailable("桌面后端初始化失败".into()))?;
+        if let Some((x, y, width, height)) = cdp_bounds {
+            desktop.set_target_rect(x, y, width, height);
+        }
+        // CDP focuses the page but does not raise a native X11 window; the WM
+        // can still keep another app on top. Raise and record the target too.
+        if cdp_focused && desktop.session == crate::desktop::SessionKind::X11 {
+            let _ = desktop.activate_browser_instance(instance.process_id, &instance.dock_badge);
+            return Ok(());
+        }
+        if cdp_focused {
+            return Ok(());
+        }
         desktop.activate_browser_instance(instance.process_id, &instance.dock_badge)
     }
 

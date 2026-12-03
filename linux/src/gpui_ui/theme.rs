@@ -24,6 +24,22 @@ impl ThemeMode {
         }
     }
 
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
+        }
+    }
+
+    pub fn state_value(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+        }
+    }
+
     pub fn is_dark(self, appearance: WindowAppearance) -> bool {
         match self {
             ThemeMode::Light => false,

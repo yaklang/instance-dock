@@ -4,11 +4,13 @@
 //! runs on a worker thread, and the UI only sends actions back through a
 //! channel. No GTK types are involved.
 
+mod icons;
 mod theme;
 mod tray;
 mod views;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,9 +29,12 @@ use crate::models::{
     ProxyPreset,
 };
 use crate::paths;
+use crate::update::{DownloadProgress, UpdateCheck};
 use theme::{Theme, ThemeMode};
 
 pub(crate) use views::Field;
+
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -55,7 +60,7 @@ impl Page {
             Page::Plugins => "本地插件",
             Page::Mcp => "MCP 网关服务",
             Page::System => "电脑控制工作台",
-            Page::Settings => "设置",
+            Page::Settings => "系统与实例偏好",
         }
     }
 
@@ -73,7 +78,7 @@ impl Page {
             Page::Plugins => "启用的扩展将在新实例中自动加载；固定工具栏于下次启动实例时生效",
             Page::Mcp => "向 Claude Desktop、Cursor 等本机 AI 客户端暴露浏览器编排与桌面控制能力",
             Page::System => "授权本机 AI Agent 观察桌面画面并执行可视化自动化操作",
-            Page::Settings => "统一管理桌面驻留、界面主题与隔离浏览器默认行为",
+            Page::Settings => "统一管理开机驻留、界面主题与隔离浏览器默认行为（开关即时生效）",
         }
     }
 }
@@ -103,6 +108,12 @@ pub(crate) enum Action {
     DeleteInstance(Uuid),
     ClearHistory,
     SelectInstance(Uuid),
+    NewTemplate,
+    SelectTemplate(Uuid),
+    SaveTemplate,
+    DeleteTemplate(Uuid),
+    ApplyTemplate(Uuid),
+    ToggleTemplatePermission(usize),
     ToggleAutostart,
     ToggleComputerUse,
     ToggleMcp,
@@ -110,6 +121,7 @@ pub(crate) enum Action {
     ToggleDialogPlugin(Uuid),
     ToggleDialogOption(usize),
     SelectDialogRuntime(usize),
+    SelectDialogTemplate(usize),
     SelectDialogProxy(usize),
     SelectInput(usize),
     SelectScreen(usize),
@@ -132,6 +144,13 @@ pub(crate) enum Action {
     RestartMcp,
     OpenDataDir,
     CopyMcpConfig,
+    ToggleUpdateMenu,
+    CheckUpdate,
+    InstallUpdate,
+    RestartUpdate,
+    ToggleAutoUpdate,
+    OpenUpdateNotes,
+    OpenUpdateDownload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,11 +163,68 @@ pub enum TrayAction {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone)]
+pub(crate) struct UpdateState {
+    pub phase: UpdatePhase,
+    pub status: String,
+    pub check: Option<UpdateCheck>,
+    pub progress: Option<DownloadProgress>,
+    pub last_check: Option<String>,
+    pub error: bool,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Idle,
+            status: format!("当前版本 v{}", crate::VERSION),
+            check: None,
+            progress: None,
+            last_check: None,
+            error: false,
+        }
+    }
+}
+
+impl UpdateState {
+    fn available_version(&self) -> Option<&str> {
+        self.check
+            .as_ref()
+            .filter(|check| check.available)
+            .map(|check| check.latest.as_str())
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.phase, UpdatePhase::Checking | UpdatePhase::Downloading)
+    }
+}
+
+#[derive(Debug)]
+enum UpdateMessage {
+    CheckFinished(Box<std::result::Result<UpdateCheck, String>>),
+    Progress(DownloadProgress),
+    Ready(PathBuf),
+    Failed(String),
+}
+
 #[derive(Debug)]
 enum UiEvent {
     Refresh,
     Toast(String),
     Tray(TrayAction),
+    AutoCheckUpdate,
+    Update(UpdateMessage),
 }
 
 #[derive(Clone)]
@@ -157,6 +233,7 @@ pub(crate) struct Snapshot {
     pub runtimes: Vec<BrowserRuntime>,
     pub plugins: Vec<crate::models::BrowserPlugin>,
     pub presets: Vec<ProxyPreset>,
+    pub templates: Vec<crate::models::BrowserTemplate>,
     pub settings: LaunchSettings,
     pub mcp: McpSettings,
     pub computer_use: ComputerUseSettings,
@@ -171,6 +248,7 @@ impl Default for Snapshot {
             runtimes: Vec::new(),
             plugins: Vec::new(),
             presets: Vec::new(),
+            templates: Vec::new(),
             settings: LaunchSettings::default(),
             mcp: McpSettings::default(),
             computer_use: ComputerUseSettings::default(),
@@ -187,6 +265,7 @@ pub(crate) struct NewDialog {
     pub port: String,
     pub flags: String,
     pub runtime: usize,
+    pub template: usize,
     pub proxy: usize,
     pub isolated: bool,
     pub plugin_ids: Vec<Uuid>,
@@ -194,6 +273,41 @@ pub(crate) struct NewDialog {
     pub ignore_certificate_errors: bool,
     pub disable_notifications: bool,
     pub use_test_type: bool,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TemplateForm {
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub region: String,
+    pub language: String,
+    pub timezone: String,
+    pub viewport_width: String,
+    pub viewport_height: String,
+    pub notifications: bool,
+    pub geolocation: bool,
+    pub camera: bool,
+    pub microphone: bool,
+    pub clipboard: bool,
+}
+
+impl TemplateForm {
+    fn from_template(template: &crate::models::BrowserTemplate) -> Self {
+        Self {
+            id: Some(template.id),
+            name: template.name.clone(),
+            region: template.region.clone(),
+            language: template.language.clone(),
+            timezone: template.timezone.clone(),
+            viewport_width: template.viewport_width.to_string(),
+            viewport_height: template.viewport_height.to_string(),
+            notifications: template.permissions.notifications,
+            geolocation: template.permissions.geolocation,
+            camera: template.permissions.camera,
+            microphone: template.permissions.microphone,
+            clipboard: template.permissions.clipboard,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -225,6 +339,8 @@ pub(crate) struct Console {
     pub(crate) page: Page,
     pub(crate) dialog: Option<NewDialog>,
     pub(crate) settings: SettingsForm,
+    pub(crate) template_form: TemplateForm,
+    pub(crate) selected_template: Option<Uuid>,
     pub(crate) theme_mode: ThemeMode,
     pub(crate) focus: Option<Field>,
     pub(crate) focus_handle: FocusHandle,
@@ -238,6 +354,9 @@ pub(crate) struct Console {
     pub(crate) quick_url: String,
     pub(crate) quick_use_proxy: bool,
     pub(crate) instance_filter: usize,
+    pub(crate) update: UpdateState,
+    pub(crate) update_menu: bool,
+    restart_path: Option<PathBuf>,
 }
 
 impl Console {
@@ -258,6 +377,8 @@ impl Console {
             page: Page::Overview,
             dialog: None,
             settings: SettingsForm::default(),
+            template_form: TemplateForm::default(),
+            selected_template: None,
             theme_mode: ThemeMode::System,
             focus: None,
             focus_handle: cx.focus_handle(),
@@ -271,13 +392,98 @@ impl Console {
             quick_url: String::new(),
             quick_use_proxy: false,
             instance_filter: 0,
+            update: UpdateState::default(),
+            update_menu: false,
+            restart_path: None,
         };
+        icons::install(&console.data_dir);
         console.refresh();
+        console.theme_mode = ThemeMode::from_setting(&console.snapshot.settings.theme);
         console.start_mcp_if_enabled();
         console.start_tick_thread();
+        console.start_update_scheduler();
         console.start_tray();
         console.start_event_loop(rx, cx);
         console
+    }
+
+    fn save_template(&mut self, cx: &mut Context<Self>) {
+        crate::logging::info("模板保存：开始");
+        let form = self.template_form.clone();
+        let name = form.name.trim().to_string();
+        if name.is_empty() {
+            self.toast = Some(("模板名称不能为空".into(), std::time::Instant::now()));
+            cx.notify();
+            return;
+        }
+        let width = form.viewport_width.trim().parse::<u32>().unwrap_or(1280);
+        let height = form.viewport_height.trim().parse::<u32>().unwrap_or(800);
+        let created_at = self
+            .snapshot
+            .templates
+            .iter()
+            .find(|template| Some(template.id) == form.id)
+            .map(|template| template.created_at)
+            .unwrap_or_else(chrono::Utc::now);
+        crate::logging::info(&format!("模板保存：name={name:?}"));
+        let template = crate::models::BrowserTemplate {
+            id: form.id.unwrap_or_else(Uuid::new_v4),
+            name,
+            region: form.region,
+            language: form.language,
+            timezone: form.timezone,
+            viewport_width: width,
+            viewport_height: height,
+            permissions: crate::models::TemplatePermissions {
+                notifications: form.notifications,
+                geolocation: form.geolocation,
+                camera: form.camera,
+                microphone: form.microphone,
+                clipboard: form.clipboard,
+            },
+            created_at,
+        };
+        if let Ok(mut engine) = self.engine.lock() {
+            match engine.save_template(template.clone()) {
+                Ok(()) => {
+                    self.selected_template = Some(template.id);
+                    self.template_form = TemplateForm::from_template(&template);
+                    self.toast = Some(("环境模板已保存".into(), std::time::Instant::now()));
+                }
+                Err(error) => {
+                    crate::logging::warn(&format!("模板保存失败：{error}"));
+                    self.toast = Some((error.to_string(), std::time::Instant::now()));
+                }
+            }
+        }
+        self.refresh();
+        cx.notify();
+    }
+
+    fn delete_template(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Ok(mut engine) = self.engine.lock() {
+            let _ = engine.delete_template(id);
+        }
+        if self.selected_template == Some(id) {
+            self.selected_template = None;
+            self.template_form = TemplateForm::default();
+        }
+        self.refresh();
+        cx.notify();
+    }
+
+    fn apply_template(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Ok(mut engine) = self.engine.lock() {
+            match engine.apply_template(id) {
+                Ok(()) => {
+                    self.toast =
+                        Some(("模板已应用为默认启动设置".into(), std::time::Instant::now()));
+                }
+                Err(error) => self.toast = Some((error.to_string(), std::time::Instant::now())),
+            }
+        }
+        self.refresh();
+        cx.notify();
     }
 
     fn refresh(&mut self) {
@@ -289,6 +495,7 @@ impl Console {
             runtimes: engine.runtimes().to_vec(),
             plugins: engine.plugins().to_vec(),
             presets: engine.state.proxy_presets.clone(),
+            templates: engine.state.templates.clone(),
             settings: engine.state.settings.clone(),
             mcp: engine.state.mcp.clone(),
             computer_use: engine.state.computer_use.clone(),
@@ -363,6 +570,32 @@ impl Console {
         tray::install(self.tx.clone());
     }
 
+    fn start_update_scheduler(&self) {
+        let tx = self.tx.clone();
+        let engine = self.engine.clone();
+        std::thread::Builder::new()
+            .name("ytray-update-scheduler".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(15));
+                let enabled = |engine: &Arc<Mutex<Engine>>| {
+                    engine
+                        .lock()
+                        .map(|engine| engine.state.settings.check_for_app_updates)
+                        .unwrap_or(false)
+                };
+                if enabled(&engine) {
+                    let _ = tx.send(UiEvent::AutoCheckUpdate);
+                }
+                loop {
+                    std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+                    if enabled(&engine) {
+                        let _ = tx.send(UiEvent::AutoCheckUpdate);
+                    }
+                }
+            })
+            .ok();
+    }
+
     fn start_event_loop(&self, rx: Receiver<UiEvent>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             Timer::after(Duration::from_millis(200)).await;
@@ -399,6 +632,20 @@ impl Console {
                             }
                         });
                     }
+                    UiEvent::AutoCheckUpdate => {
+                        let _ = this.update(cx, |console, cx| {
+                            if console.snapshot.settings.check_for_app_updates
+                                && !console.update.busy()
+                            {
+                                console.check_update(cx);
+                            }
+                        });
+                    }
+                    UiEvent::Update(message) => {
+                        let _ = this.update(cx, |console, cx| {
+                            console.apply_update_message(message, cx);
+                        });
+                    }
                 }
             }
         })
@@ -416,7 +663,8 @@ impl Console {
             TrayAction::StopAll => self.stop_all(),
             TrayAction::CheckUpdate => {
                 window.activate_window();
-                self.check_update();
+                self.update_menu = true;
+                self.check_update(cx);
             }
             TrayAction::Quit => {
                 self.shutdown();
@@ -516,6 +764,7 @@ impl Console {
             port: self.snapshot.settings.debug_port.max(1024).to_string(),
             flags: self.snapshot.settings.additional_flags.clone(),
             runtime,
+            template: 0,
             proxy: if self.snapshot.settings.proxy_server.trim().is_empty() {
                 0
             } else {
@@ -585,8 +834,15 @@ impl Console {
                 self.page = page;
                 self.dialog = None;
                 self.theme_menu = false;
+                self.update_menu = false;
                 if page == Page::Settings {
                     self.open_settings(cx);
+                }
+                if page == Page::Environments && self.selected_template.is_none() {
+                    if let Some(template) = self.snapshot.templates.first().cloned() {
+                        self.selected_template = Some(template.id);
+                        self.template_form = TemplateForm::from_template(&template);
+                    }
                 }
                 self.focus = None;
                 cx.notify();
@@ -595,18 +851,36 @@ impl Console {
             Action::CloseOverlay => {
                 self.dialog = None;
                 self.theme_menu = false;
+                self.update_menu = false;
                 self.focus = None;
                 cx.notify();
             }
             Action::ToggleThemeMenu => {
                 self.theme_menu = !self.theme_menu;
+                self.update_menu = false;
                 cx.notify();
             }
             Action::SelectTheme(index) => {
                 self.theme_mode = ThemeMode::from_index(index);
                 self.theme_menu = false;
+                if let Ok(mut engine) = self.engine.lock() {
+                    engine.state.settings.theme = self.theme_mode.state_value().to_string();
+                    let _ = engine.save();
+                }
+                self.snapshot.settings.theme = self.theme_mode.state_value().to_string();
                 cx.notify();
             }
+            Action::ToggleUpdateMenu => {
+                self.update_menu = !self.update_menu;
+                self.theme_menu = false;
+                cx.notify();
+            }
+            Action::CheckUpdate => self.check_update(cx),
+            Action::InstallUpdate => self.install_update(cx),
+            Action::RestartUpdate => self.restart_update(cx),
+            Action::ToggleAutoUpdate => self.toggle_auto_update(cx),
+            Action::OpenUpdateNotes => self.open_update_notes(cx),
+            Action::OpenUpdateDownload => self.open_update_download(cx),
             Action::Quit => {
                 self.shutdown();
                 cx.quit();
@@ -698,6 +972,48 @@ impl Console {
                     .map_err(|error| error.to_string())?;
                 Ok("历史记录已清空".into())
             }),
+            Action::NewTemplate => {
+                self.selected_template = None;
+                self.template_form = TemplateForm {
+                    name: "新环境模板".into(),
+                    language: "en-US".into(),
+                    viewport_width: "1280".into(),
+                    viewport_height: "800".into(),
+                    notifications: true,
+                    geolocation: true,
+                    camera: true,
+                    microphone: true,
+                    clipboard: true,
+                    ..TemplateForm::default()
+                };
+                self.focus = Some(Field::TemplateName);
+                cx.notify();
+            }
+            Action::SelectTemplate(id) => {
+                self.selected_template = Some(id);
+                if let Some(template) = self
+                    .snapshot
+                    .templates
+                    .iter()
+                    .find(|template| template.id == id)
+                {
+                    self.template_form = TemplateForm::from_template(template);
+                }
+                cx.notify();
+            }
+            Action::SaveTemplate => self.save_template(cx),
+            Action::DeleteTemplate(id) => self.delete_template(id, cx),
+            Action::ApplyTemplate(id) => self.apply_template(id, cx),
+            Action::ToggleTemplatePermission(index) => {
+                match index {
+                    0 => self.template_form.notifications = !self.template_form.notifications,
+                    1 => self.template_form.geolocation = !self.template_form.geolocation,
+                    2 => self.template_form.camera = !self.template_form.camera,
+                    3 => self.template_form.microphone = !self.template_form.microphone,
+                    _ => self.template_form.clipboard = !self.template_form.clipboard,
+                }
+                cx.notify();
+            }
             Action::SelectInstance(id) => {
                 self.selected_instance = Some(id);
                 cx.notify();
@@ -859,6 +1175,12 @@ impl Console {
                     cx.notify();
                 }
             }
+            Action::SelectDialogTemplate(index) => {
+                if let Some(dialog) = self.dialog.as_mut() {
+                    dialog.template = index;
+                    cx.notify();
+                }
+            }
             Action::SelectDialogProxy(index) => {
                 if let Some(dialog) = self.dialog.as_mut() {
                     dialog.proxy = index;
@@ -959,6 +1281,7 @@ impl Console {
                     engine.state.settings.default_runtime_id = runtime;
                     let _ = engine.save();
                 }
+                self.theme_mode = ThemeMode::System;
                 self.open_settings(cx);
                 self.toast = Some(("已重置为默认设置".into(), std::time::Instant::now()));
                 cx.notify();
@@ -1028,23 +1351,214 @@ impl Console {
                 | Action::OpenPage(_)
                 | Action::SelectSearch
                 | Action::ToggleThemeMenu
+                | Action::ToggleUpdateMenu
         ) {
             window.focus(&self.focus_handle);
         }
     }
 
-    fn check_update(&self) {
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.busy() {
+            return;
+        }
+        self.update.phase = UpdatePhase::Checking;
+        self.update.status = "正在检查 YTray 更新…".into();
+        self.update.error = false;
+        self.update.progress = None;
+        let tx = self.tx.clone();
+        let url = crate::update::manifest_url();
+        std::thread::spawn(move || {
+            let result =
+                crate::update::check_from(&url, crate::VERSION).map_err(|error| error.to_string());
+            let _ = tx.send(UiEvent::Update(UpdateMessage::CheckFinished(Box::new(
+                result,
+            ))));
+        });
+        cx.notify();
+    }
+
+    fn apply_update_message(&mut self, message: UpdateMessage, cx: &mut Context<Self>) {
+        match message {
+            UpdateMessage::CheckFinished(result) => {
+                let result = *result;
+                self.update.last_check =
+                    Some(chrono::Local::now().format("%Y-%m-%d %H:%M").to_string());
+                match result {
+                    Ok(check) => {
+                        if check.available {
+                            self.update.phase = UpdatePhase::Available;
+                            self.update.status = if check.asset.is_some() {
+                                format!("发现新版本 v{} · 当前 v{}", check.latest, check.current)
+                            } else {
+                                format!(
+                                    "发现 v{}，但该版本没有 Linux AppImage，请手动下载",
+                                    check.latest
+                                )
+                            };
+                            self.update.error = false;
+                        } else {
+                            self.update.phase = UpdatePhase::UpToDate;
+                            self.update.status = format!("YTray v{} 已是最新版本", check.current);
+                            self.update.error = false;
+                        }
+                        self.update.check = Some(check);
+                    }
+                    Err(error) => {
+                        self.update.phase = UpdatePhase::Failed;
+                        self.update.status = format!("检查更新失败 · {error}");
+                        self.update.error = true;
+                        self.update.check = None;
+                    }
+                }
+                self.update.progress = None;
+            }
+            UpdateMessage::Progress(progress) => {
+                self.update.phase = UpdatePhase::Downloading;
+                self.update.progress = Some(progress);
+                self.update.status = format!(
+                    "正在下载并校验 · {:.1} / {:.1} MB",
+                    progress.downloaded as f64 / 1_048_576.0,
+                    progress.total as f64 / 1_048_576.0
+                );
+                self.update.error = false;
+            }
+            UpdateMessage::Ready(path) => {
+                self.update.phase = UpdatePhase::Ready;
+                self.update.status = "更新已下载并通过 SHA-256 校验，重启 YTray 后生效。".into();
+                self.update.progress = None;
+                self.update.error = false;
+                self.restart_path = Some(path);
+                self.update_menu = true;
+            }
+            UpdateMessage::Failed(error) => {
+                self.update.phase = UpdatePhase::Failed;
+                self.update.status = error;
+                self.update.progress = None;
+                self.update.error = true;
+                self.update_menu = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.busy() || self.update.phase == UpdatePhase::Ready {
+            return;
+        }
+        let Some(asset) = self
+            .update
+            .check
+            .as_ref()
+            .and_then(|check| check.asset.clone())
+        else {
+            self.update.phase = UpdatePhase::Failed;
+            self.update.status = "当前版本没有可安装的 Linux AppImage，请使用「手动下载」。".into();
+            self.update.error = true;
+            cx.notify();
+            return;
+        };
+        let Some(target) = crate::update::appimage_path() else {
+            self.update.phase = UpdatePhase::Failed;
+            self.update.status =
+                "当前不是 AppImage 安装（deb/rpm 请用包管理器更新），或 APPIMAGE 未设置。".into();
+            self.update.error = true;
+            cx.notify();
+            return;
+        };
+        self.update.phase = UpdatePhase::Downloading;
+        self.update.status = "正在下载并校验，完成后会重新启动 YTray。".into();
+        self.update.progress = Some(DownloadProgress {
+            downloaded: 0,
+            total: asset.size,
+        });
+        self.update.error = false;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let message = match crate::update::check(crate::VERSION) {
-                Ok(check) if check.available => {
-                    format!("发现新版本 v{}（当前 v{}）", check.latest, check.current)
+            let progress_tx = tx.clone();
+            let result = crate::update::install_appimage(&asset, &target, move |progress| {
+                let _ = progress_tx.send(UiEvent::Update(UpdateMessage::Progress(progress)));
+            });
+            match result {
+                Ok(path) => {
+                    let _ = tx.send(UiEvent::Update(UpdateMessage::Ready(path)));
                 }
-                Ok(check) => format!("YTray v{} 已是最新版本", check.current),
-                Err(error) => format!("检查更新失败：{error}"),
-            };
-            let _ = tx.send(UiEvent::Toast(message));
+                Err(error) => {
+                    let _ = tx.send(UiEvent::Update(UpdateMessage::Failed(error.to_string())));
+                }
+            }
         });
+        cx.notify();
+    }
+
+    fn restart_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.restart_path.clone() else {
+            return;
+        };
+        self.stop_mcp();
+        match crate::update::launch_updated_appimage(&path) {
+            Ok(_) => {
+                RESTARTING.store(true, Ordering::SeqCst);
+                cx.quit();
+            }
+            Err(error) => {
+                let _ = crate::update::rollback_appimage(&path);
+                self.update.phase = UpdatePhase::Failed;
+                self.update.status = format!("{error}；已回退到旧版本。");
+                self.update.error = true;
+                self.start_mcp_if_enabled();
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_auto_update(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.snapshot.settings.check_for_app_updates;
+        self.snapshot.settings.check_for_app_updates = enabled;
+        if let Ok(mut engine) = self.engine.lock() {
+            engine.state.settings.check_for_app_updates = enabled;
+            let _ = engine.save();
+        }
+        self.toast = Some((
+            if enabled {
+                "已开启自动检测更新".into()
+            } else {
+                "已关闭自动检测更新".into()
+            },
+            std::time::Instant::now(),
+        ));
+        cx.notify();
+    }
+
+    fn open_update_notes(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .update
+            .check
+            .as_ref()
+            .and_then(|check| check.notes_url.clone());
+        if let Some(url) = url {
+            if let Err(error) = crate::update::open_url(&url) {
+                self.toast = Some((error.to_string(), std::time::Instant::now()));
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_update_download(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .update
+            .check
+            .as_ref()
+            .and_then(|check| {
+                check
+                    .appimage_url
+                    .clone()
+                    .or_else(|| check.notes_url.clone())
+            })
+            .unwrap_or_else(|| "https://github.com/yaklang/ytray/releases".into());
+        if let Err(error) = crate::update::open_url(&url) {
+            self.toast = Some((error.to_string(), std::time::Instant::now()));
+        }
+        cx.notify();
     }
 
     fn quick_launch(&mut self, use_proxy: bool, cx: &mut Context<Self>) {
@@ -1239,6 +1753,20 @@ impl Console {
         settings.ignore_certificate_errors = dialog.ignore_certificate_errors;
         settings.disable_notifications = dialog.disable_notifications;
         settings.use_test_type = dialog.use_test_type;
+        if let Some(template) = dialog
+            .template
+            .checked_sub(1)
+            .and_then(|index| self.snapshot.templates.get(index))
+        {
+            settings.template_name = template.name.clone();
+            settings.language = template.language.clone();
+            settings.timezone = template.timezone.clone();
+            settings.viewport_width = template.viewport_width;
+            settings.viewport_height = template.viewport_height;
+            settings.permissions = template.permissions.clone();
+        } else {
+            settings.template_name.clear();
+        }
         match dialog.proxy {
             0 => {
                 settings.proxy_server.clear();
@@ -1281,6 +1809,11 @@ impl Console {
                 cx.notify();
                 return;
             }
+            if self.update_menu {
+                self.update_menu = false;
+                cx.notify();
+                return;
+            }
             if let Some(dialog) = self.dialog.as_mut() {
                 if dialog.step > 0 {
                     dialog.step -= 1;
@@ -1299,6 +1832,16 @@ impl Console {
             return;
         };
         let control = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if control && key == "s" && self.page == Page::Environments {
+            self.save_template(cx);
+            return;
+        }
+        if control && key == "enter" && self.page == Page::Environments {
+            if let Some(id) = self.selected_template {
+                self.apply_template(id, cx);
+            }
+            return;
+        }
         if control && key == "a" {
             if let Some(target) = self.field_mut(field) {
                 target.clear();
@@ -1386,6 +1929,14 @@ impl Console {
                 Field::ProxyPass,
             ],
             Page::Mcp => vec![Field::McpPort],
+            Page::Environments => vec![
+                Field::TemplateName,
+                Field::TemplateRegion,
+                Field::TemplateLanguage,
+                Field::TemplateTimezone,
+                Field::TemplateViewportWidth,
+                Field::TemplateViewportHeight,
+            ],
             _ => Vec::new(),
         }
     }
@@ -1405,6 +1956,12 @@ impl Console {
             Field::ProxyUser => Some(&mut self.settings.proxy_user),
             Field::ProxyPass => Some(&mut self.settings.proxy_pass),
             Field::McpPort => Some(&mut self.settings.mcp_port),
+            Field::TemplateName => Some(&mut self.template_form.name),
+            Field::TemplateRegion => Some(&mut self.template_form.region),
+            Field::TemplateLanguage => Some(&mut self.template_form.language),
+            Field::TemplateTimezone => Some(&mut self.template_form.timezone),
+            Field::TemplateViewportWidth => Some(&mut self.template_form.viewport_width),
+            Field::TemplateViewportHeight => Some(&mut self.template_form.viewport_height),
             Field::Search => Some(&mut self.search),
         }
     }
@@ -1413,76 +1970,81 @@ impl Console {
 pub fn run(engine: Arc<Mutex<Engine>>, data_dir: PathBuf, hidden: bool) -> Result<(), String> {
     let mcp: Arc<Mutex<Option<McpServer>>> = Arc::new(Mutex::new(None));
     let (tx, rx) = mpsc::channel();
-    Application::new().run(move |cx: &mut App| {
-        if let Ok(mut engine) = engine.lock() {
-            paths::ensure_data_dirs().ok();
-            engine.normalize_defaults();
-        }
-        let quit_engine = engine.clone();
-        let quit_mcp = mcp.clone();
-        cx.on_app_quit(move |_| {
-            if let Ok(mut handle) = quit_mcp.lock() {
-                if let Some(server) = handle.as_mut() {
-                    server.stop();
+    let assets = icons::YtrayAssets::new(&data_dir);
+    Application::new()
+        .with_assets(assets)
+        .run(move |cx: &mut App| {
+            if let Ok(mut engine) = engine.lock() {
+                paths::ensure_data_dirs().ok();
+                engine.normalize_defaults();
+            }
+            let quit_engine = engine.clone();
+            let quit_mcp = mcp.clone();
+            cx.on_app_quit(move |_| {
+                if let Ok(mut handle) = quit_mcp.lock() {
+                    if let Some(server) = handle.as_mut() {
+                        server.stop();
+                    }
                 }
-            }
-            if let Ok(mut engine) = quit_engine.lock() {
-                let _ = engine.stop_all();
-            }
-            async {}
-        })
-        .detach();
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let bounds = Bounds::centered(None, size(px(1280.0), px(804.0)), cx);
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(SharedString::from("YTray")),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                app_id: Some(crate::APP_ID.to_string()),
-                window_min_size: Some(size(px(1060.0), px(680.0))),
-                window_decorations: Some(WindowDecorations::Client),
-                show: true,
-                focus: !hidden,
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.on_window_should_close(cx, |_, cx| {
+                if !RESTARTING.load(Ordering::SeqCst) {
+                    if let Ok(mut engine) = quit_engine.lock() {
+                        let _ = engine.stop_all();
+                    }
+                }
+                async {}
+            })
+            .detach();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
                     cx.quit();
-                    true
-                });
-                let console = cx.new(|cx| {
-                    Console::new(
-                        engine.clone(),
-                        data_dir.clone(),
-                        mcp.clone(),
-                        tx.clone(),
-                        rx,
-                        cx,
-                    )
-                });
-                let handle = console.read(cx).focus_handle.clone();
-                window.focus(&handle);
-                console
-            },
-        );
-        if opened.is_err() {
-            eprintln!("无法创建窗口");
-            cx.quit();
-            return;
-        }
-        if !hidden {
-            cx.activate(true);
-        }
-    });
+                }
+            })
+            .detach();
+
+            let bounds = Bounds::centered(None, size(px(1280.0), px(804.0)), cx);
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some(SharedString::from("YTray")),
+                        appears_transparent: false,
+                        traffic_light_position: None,
+                    }),
+                    app_id: Some(crate::APP_ID.to_string()),
+                    window_min_size: Some(size(px(1060.0), px(680.0))),
+                    window_decorations: Some(WindowDecorations::Client),
+                    show: true,
+                    focus: !hidden,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    window.on_window_should_close(cx, |_, cx| {
+                        cx.quit();
+                        true
+                    });
+                    let console = cx.new(|cx| {
+                        Console::new(
+                            engine.clone(),
+                            data_dir.clone(),
+                            mcp.clone(),
+                            tx.clone(),
+                            rx,
+                            cx,
+                        )
+                    });
+                    let handle = console.read(cx).focus_handle.clone();
+                    window.focus(&handle);
+                    console
+                },
+            );
+            if opened.is_err() {
+                eprintln!("无法创建窗口");
+                cx.quit();
+                return;
+            }
+            if !hidden {
+                cx.activate(true);
+            }
+        });
     Ok(())
 }

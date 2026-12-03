@@ -264,11 +264,17 @@ impl InputBackend for WaylandInput {
                 Err(YTrayError::Desktop("ydotool type 失败".into()))
             };
         }
+        let layout =
+            crate::desktop::layout::LayoutMap::new(&crate::desktop::layout::active_layout());
         for c in text.chars() {
             if c == '\r' {
                 continue;
             }
-            let Some((code, shift)) = keymap::char_key(c) else {
+            let mapped = layout
+                .as_ref()
+                .and_then(|layout| layout.key_for_char(c))
+                .or_else(|| keymap::char_key(c));
+            let Some((code, shift)) = mapped else {
                 return Err(YTrayError::Desktop(format!("字符无法映射到键码：{c:?}")));
             };
             self.with_keyboard(|keyboard| {
@@ -311,7 +317,9 @@ impl InputBackend for WaylandInput {
             } else {
                 c
             };
-            keymap::char_key(c)
+            crate::desktop::layout::LayoutMap::new(&crate::desktop::layout::active_layout())
+                .and_then(|layout| layout.key_for_char(c))
+                .or_else(|| keymap::char_key(c))
                 .map(|(code, _)| code)
                 .ok_or_else(|| YTrayError::Desktop(format!("不支持的按键：{key}")))?
         } else {

@@ -1,6 +1,8 @@
 pub mod atspi;
 pub mod displayconfig;
 pub mod keymap;
+pub mod layout;
+pub mod overlay;
 pub mod portal;
 pub mod uinput;
 pub mod wayland;
@@ -90,6 +92,11 @@ pub struct DesktopStatus {
     pub screen_available: bool,
     pub scale: f64,
     pub scale_source: String,
+    pub image_scale: f64,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub pointer: Option<(f64, f64)>,
+    pub target: Option<overlay::Rect>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
 }
@@ -102,8 +109,11 @@ pub struct Desktop {
     pub warnings: Vec<String>,
     scale: f64,
     scale_source: String,
+    image_scale: f64,
     logical_width: u32,
     logical_height: u32,
+    pointer: Option<(f64, f64)>,
+    target: Option<overlay::Rect>,
 }
 
 /// Resolve the display session. SSH sessions report `tty`, so fall back to
@@ -240,7 +250,29 @@ impl Desktop {
             },
         }
 
-        let scale = 1.0;
+        // Mutter exposes the real global scale before the first screenshot;
+        // without this, desktop_status lies (1.0 on a 2x desktop) until a
+        // capture happens.
+        let (scale, scale_source, logical_width, logical_height) = match displayconfig::query() {
+            Some(layout) => (
+                layout.max_scale.max(0.1),
+                "mutter-displayconfig".to_string(),
+                layout.width.round() as u32,
+                layout.height.round() as u32,
+            ),
+            None => {
+                // X11 has no Mutter DisplayConfig. Ask the screen backend for
+                // the XRandR size so `--desktop-status` is useful before the
+                // first screenshot.
+                let size = screen
+                    .as_mut()
+                    .and_then(|screen| screen.logical_size_hint());
+                match size {
+                    Some((width, height)) => (1.0, "x11-xrandr".to_string(), width, height),
+                    None => (1.0, "uninitialized".to_string(), 0, 0),
+                }
+            }
+        };
         Self {
             session,
             input,
@@ -248,9 +280,12 @@ impl Desktop {
             notes,
             warnings,
             scale,
-            scale_source: "uninitialized".into(),
-            logical_width: 0,
-            logical_height: 0,
+            scale_source,
+            image_scale: scale,
+            logical_width,
+            logical_height,
+            pointer: None,
+            target: None,
         }
     }
 
@@ -271,6 +306,11 @@ impl Desktop {
             screen_available: self.screen.is_some(),
             scale: self.scale,
             scale_source: self.scale_source.clone(),
+            image_scale: self.image_scale,
+            logical_width: self.logical_width,
+            logical_height: self.logical_height,
+            pointer: self.pointer,
+            target: self.target,
             notes: self.notes.clone(),
             warnings: self.warnings.clone(),
         }
@@ -291,12 +331,45 @@ impl Desktop {
             .screen
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的截图后端".into()))?;
-        let capture = screen.capture()?;
+        let mut capture = screen.capture()?;
         self.scale = capture.scale.max(0.1);
         self.scale_source = capture.scale_source.clone();
+        // `image_scale` belongs to the preview returned by desktop_get_state.
+        // Do not reset it here: periodic captures would silently make the next
+        // click use logical pixels instead of preview pixels.
         self.logical_width = capture.logical_width;
         self.logical_height = capture.logical_height;
+
+        if std::env::var_os("YTRAY_DISABLE_OVERLAY").is_none() {
+            if let Ok(image) = image::load_from_memory(&capture.png) {
+                let mut rgba = image.to_rgba8();
+                if let Some(rect) = self.target {
+                    overlay::draw_target(&mut rgba, rect, self.scale);
+                }
+                if let Some((x, y)) = self.pointer {
+                    overlay::draw_cursor(&mut rgba, x, y, self.scale);
+                }
+                let mut annotated = Vec::new();
+                if rgba
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut annotated),
+                        image::ImageFormat::Png,
+                    )
+                    .is_ok()
+                {
+                    capture.png = annotated;
+                }
+            }
+        }
         Ok(capture)
+    }
+
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        self.pointer
+    }
+
+    pub fn target(&self) -> Option<overlay::Rect> {
+        self.target
     }
 
     pub fn list_windows(&mut self) -> Result<Vec<WindowInfo>> {
@@ -313,6 +386,12 @@ impl Desktop {
             .into_iter()
             .find(|window| window.id == window_id)
             .ok_or_else(|| YTrayError::Desktop(format!("窗口不存在：{window_id}")))?;
+        self.target = Some(overlay::Rect {
+            x: window.x,
+            y: window.y,
+            width: window.width,
+            height: window.height,
+        });
         self.screen
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的窗口后端".into()))?
@@ -342,8 +421,28 @@ impl Desktop {
         let Some(candidate) = candidate else {
             return Err(YTrayError::Desktop("没有找到浏览器窗口".into()));
         };
+        self.target = Some(overlay::Rect {
+            x: candidate.x,
+            y: candidate.y,
+            width: candidate.width,
+            height: candidate.height,
+        });
         let id = candidate.id.clone();
         self.activate(&id)
+    }
+
+    /// Record a target rectangle discovered through CDP. Native Wayland
+    /// Chrome is invisible to AT-SPI, so its own window bounds are the only
+    /// reliable source for the screenshot highlight.
+    pub fn set_target_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        if width > 0.0 && height > 0.0 {
+            self.target = Some(overlay::Rect {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
     }
 
     pub fn click(
@@ -354,26 +453,38 @@ impl Desktop {
         count: u32,
     ) -> Result<()> {
         self.ensure_scale()?;
-        let (logical_x, logical_y) = (image_x / self.scale, image_y / self.scale);
+        let image_scale = if self.image_scale > 0.0 {
+            self.image_scale
+        } else {
+            self.scale
+        };
+        let (logical_x, logical_y) = (image_x / image_scale, image_y / image_scale);
         let input = self
             .input
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?;
         input.set_bounds(self.logical_width as f64, self.logical_height as f64);
         input.move_to(logical_x, logical_y)?;
+        self.pointer = Some((logical_x, logical_y));
         std::thread::sleep(std::time::Duration::from_millis(60));
         input.click(button, count)
     }
 
     pub fn move_to(&mut self, image_x: f64, image_y: f64) -> Result<()> {
         self.ensure_scale()?;
-        let (logical_x, logical_y) = (image_x / self.scale, image_y / self.scale);
+        let image_scale = if self.image_scale > 0.0 {
+            self.image_scale
+        } else {
+            self.scale
+        };
+        let (logical_x, logical_y) = (image_x / image_scale, image_y / image_scale);
         let width = self.logical_width as f64;
         let height = self.logical_height as f64;
         self.input
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?
             .set_bounds(width, height);
+        self.pointer = Some((logical_x, logical_y));
         self.input
             .as_mut()
             .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?
@@ -403,6 +514,23 @@ impl Desktop {
 
     pub fn scale(&self) -> f64 {
         self.scale
+    }
+
+    /// The ratio between the most recently returned image and the logical
+    /// desktop. A downscaled preview and a full screenshot need different
+    /// coordinate conversions.
+    pub fn image_scale(&self) -> f64 {
+        self.image_scale
+    }
+
+    pub fn set_image_scale(&mut self, scale: f64) {
+        if scale > 0.0 {
+            self.image_scale = scale;
+        }
+    }
+
+    pub fn logical_size(&self) -> (u32, u32) {
+        (self.logical_width, self.logical_height)
     }
 
     pub fn scale_source(&self) -> &str {

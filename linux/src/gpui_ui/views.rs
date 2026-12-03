@@ -2,12 +2,12 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{
-    div, img, prelude::*, px, rgb, Context, Div, Image, ImageFormat, ImageSource, MouseButton,
+    div, img, prelude::*, px, rgb, svg, Context, Div, Image, ImageFormat, ImageSource, MouseButton,
     ObjectFit, Render, SharedString, Stateful, Window,
 };
 
 use super::theme::{Theme, ThemeMode};
-use super::{Action, Console, Page};
+use super::{Action, Console, Page, UpdatePhase};
 use crate::models::{BrowserInstance, BrowserPlugin, BrowserRuntime, InstanceStatus};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,12 @@ pub(crate) enum Field {
     ProxyUser,
     ProxyPass,
     McpPort,
+    TemplateName,
+    TemplateRegion,
+    TemplateLanguage,
+    TemplateTimezone,
+    TemplateViewportWidth,
+    TemplateViewportHeight,
     Search,
 }
 
@@ -54,6 +60,9 @@ impl Console {
             .child(self.render_status_bar(&theme, cx));
         if self.theme_menu {
             root = root.child(self.render_theme_menu(&theme, cx));
+        }
+        if self.update_menu {
+            root = root.child(self.render_update_popup(&theme, cx));
         }
         if self.dialog.is_some() {
             root = root.child(self.render_wizard(&theme, cx));
@@ -110,13 +119,48 @@ impl Console {
                     )
                     .child(
                         div()
-                            .px(px(6.))
-                            .py(px(1.))
+                            .id("version-button")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(7.))
+                            .py(px(2.))
                             .rounded_full()
-                            .bg(theme.muted_bg)
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(if self.update.available_version().is_some() {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
+                            .bg(if self.update.available_version().is_some() {
+                                theme.accent_soft
+                            } else {
+                                theme.muted_bg
+                            })
                             .text_size(px(9.5))
-                            .text_color(theme.muted)
-                            .child(format!("v{}", crate::VERSION)),
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.update.available_version().is_some() {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            })
+                            .hover(move |style| style.bg(theme.card_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.on_action(Action::ToggleUpdateMenu, window, cx)
+                                }),
+                            )
+                            .child(format!(
+                                "v{}",
+                                self.update.available_version().unwrap_or(crate::VERSION)
+                            ))
+                            .when(self.update.available_version().is_some(), |pill| {
+                                pill.child(
+                                    div().w(px(5.)).h(px(5.)).rounded_full().bg(theme.accent),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -155,14 +199,30 @@ impl Console {
                                 theme.titlebar
                             })
                             .hover(move |style| style.bg(theme.card_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.on_action(Action::ToggleThemeMenu, window, cx)
-                            }))
-                            .child(match self.theme_mode {
-                                ThemeMode::System => "◐",
-                                ThemeMode::Light => "☀",
-                                ThemeMode::Dark => "☾",
-                            }),
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.on_action(Action::ToggleThemeMenu, window, cx)
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .path(self.icon_path(
+                                        "theme",
+                                        match self.theme_mode {
+                                            ThemeMode::System => "system",
+                                            ThemeMode::Light => "light",
+                                            ThemeMode::Dark => "dark",
+                                        },
+                                    ))
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .text_color(if self.theme_menu {
+                                        theme.accent
+                                    } else {
+                                        theme.secondary
+                                    }),
+                            ),
                     )
                     .child(self.window_button("min", "—", false, theme, cx, |window| {
                         window.minimize_window()
@@ -177,7 +237,7 @@ impl Console {
     fn window_button(
         &self,
         id: &'static str,
-        glyph: &'static str,
+        _glyph: &'static str,
         close: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -203,14 +263,23 @@ impl Console {
                     .bg(hover)
                     .text_color(if close { rgb(0xffffff) } else { theme.text })
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if close {
-                    this.on_action(Action::Quit, window, cx);
-                } else {
-                    action(window);
-                }
-            }))
-            .child(glyph)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if close {
+                        this.on_action(Action::Quit, window, cx);
+                    } else {
+                        action(window);
+                    }
+                }),
+            )
+            .child(
+                svg()
+                    .path(self.icon_path("window", id))
+                    .w(px(10.))
+                    .h(px(10.))
+                    .text_color(theme.secondary),
+            )
     }
 
     fn render_sidebar(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -286,20 +355,20 @@ impl Console {
     fn nav_item(
         &self,
         id: &'static str,
-        glyph: &'static str,
+        _glyph: &'static str,
         label: &'static str,
         page: Page,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        self.nav_item_count(id, glyph, label, page, 0, theme, cx)
+        self.nav_item_count(id, "", label, page, 0, theme, cx)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn nav_item_count(
         &self,
         id: &'static str,
-        glyph: &'static str,
+        _glyph: &'static str,
         label: &'static str,
         page: Page,
         badge: usize,
@@ -310,6 +379,7 @@ impl Console {
         let accent = theme.accent;
         div()
             .id(SharedString::from(format!("nav-{id}")))
+            .relative()
             .flex()
             .items_center()
             .gap_3()
@@ -333,15 +403,26 @@ impl Console {
                     style.bg(theme.card_hover).text_color(theme.text)
                 }
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.on_action(Action::OpenPage(page), window, cx)
-            }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::OpenPage(page), window, cx)
+                }),
+            )
             .child(
-                div()
-                    .w(px(18.))
-                    .font_family("DejaVu Sans")
-                    .text_size(px(15.))
-                    .child(glyph.to_string()),
+                div().w(px(18.)).flex().items_center().child(
+                    svg()
+                        .path(self.icon_path("nav", id))
+                        .w(px(17.))
+                        .h(px(17.))
+                        .text_color(if selected { accent } else { theme.secondary })
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.on_action(Action::OpenPage(page), window, cx)
+                            }),
+                        ),
+                ),
             )
             .child(
                 div()
@@ -352,7 +433,13 @@ impl Console {
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .child(label.to_string()),
+                    .child(label.to_string())
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::OpenPage(page), window, cx)
+                        }),
+                    ),
             )
             .when(badge > 0, |row| {
                 row.child(
@@ -386,6 +473,14 @@ impl Console {
         } else {
             item
         }
+    }
+
+    fn icon_path(&self, group: &str, name: &str) -> SharedString {
+        SharedString::from(
+            super::icons::path(&self.data_dir, group, name)
+                .to_string_lossy()
+                .to_string(),
+        )
     }
 
     fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -832,9 +927,12 @@ impl Console {
                     .border_color(theme.border)
                     .bg(theme.input)
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_action(Action::CycleQuickRuntime, window, cx)
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.on_action(Action::CycleQuickRuntime, window, cx)
+                        }),
+                    )
                     .child(self.browser_mark())
                     .child(
                         div()
@@ -1114,9 +1212,12 @@ impl Console {
             } else {
                 theme.secondary
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.on_action(Action::SelectInstanceFilter(index), window, cx)
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::SelectInstanceFilter(index), window, cx)
+                }),
+            )
             .child(label.to_string())
     }
 
@@ -1228,9 +1329,12 @@ impl Console {
                     style.bg(theme.card_hover)
                 }
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.on_action(Action::SelectInstance(id), window, cx)
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::SelectInstance(id), window, cx)
+                }),
+            )
             .child(self.browser_mark_large())
             .child(
                 div()
@@ -1519,6 +1623,14 @@ impl Console {
                     theme,
                     cx,
                 ))
+                .child(self.setting_toggle(
+                    "自动检测应用与插件更新",
+                    "后台静默检查新版本并在标题栏提示，不会自动重启浏览器。",
+                    self.snapshot.settings.check_for_app_updates,
+                    Action::ToggleAutoUpdate,
+                    theme,
+                    cx,
+                ))
                 .child(
                     div()
                         .text_size(px(10.5))
@@ -1714,12 +1826,13 @@ impl Console {
         let mode = ThemeMode::from_index(index);
         let selected = self.theme_mode == mode;
         let icon = match mode {
-            ThemeMode::System => "▭",
-            ThemeMode::Light => "☀",
-            ThemeMode::Dark => "☾",
+            ThemeMode::System => "system",
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
         };
         div()
             .id(SharedString::from(format!("theme-choice-{index}")))
+            .relative()
             .flex()
             .flex_col()
             .items_center()
@@ -1736,9 +1849,12 @@ impl Console {
                 theme.input
             })
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.on_action(Action::SelectTheme(index), window, cx)
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::SelectTheme(index), window, cx)
+                }),
+            )
             .child(
                 div()
                     .w(px(12.))
@@ -1751,19 +1867,42 @@ impl Console {
                         theme.accent
                     } else {
                         theme.input
-                    })),
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::SelectTheme(index), window, cx)
+                        }),
+                    ),
             )
             .child(
-                div()
-                    .font_family("DejaVu Sans")
-                    .text_size(px(17.))
-                    .child(icon),
+                svg()
+                    .path(self.icon_path("theme", icon))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .text_color(if selected {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::SelectTheme(index), window, cx)
+                        }),
+                    ),
             )
             .child(
                 div()
                     .text_size(px(11.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(mode.label()),
+                    .child(mode.label())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::SelectTheme(index), window, cx)
+                        }),
+                    ),
             )
     }
 
@@ -2200,9 +2339,13 @@ impl Console {
                     .h(px(34.))
                     .rounded_md()
                     .bg(theme.accent_soft)
-                    .text_size(px(15.))
-                    .text_color(theme.accent)
-                    .child("⬒"),
+                    .child(
+                        svg()
+                            .path(self.icon_path("nav", "plugins"))
+                            .w(px(18.))
+                            .h(px(18.))
+                            .text_color(theme.accent),
+                    ),
             )
             .child(
                 div()
@@ -2518,37 +2661,346 @@ impl Console {
                 "new-environment",
                 "新建模板",
                 false,
-                Action::NewDialog,
+                Action::NewTemplate,
                 theme,
                 cx,
             )),
             theme,
         );
-        let empty =
-            self.panel(theme)
-                .h(px(300.))
+        let mut list = div().flex().flex_col().gap_2();
+        if self.snapshot.templates.is_empty() {
+            list = list.child(self.empty_panel("尚未保存环境模板", theme));
+        }
+        for template in &self.snapshot.templates {
+            let selected = self.selected_template == Some(template.id);
+            let template_id = template.id;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("template-{}", template.id)))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected { theme.accent } else { theme.border })
+                    .bg(if selected {
+                        theme.accent_soft
+                    } else {
+                        theme.input
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::SelectTemplate(template_id), window, cx)
+                        }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(template.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(format!(
+                                "{} · {} · {}×{}",
+                                if template.region.is_empty() {
+                                    "默认地区"
+                                } else {
+                                    &template.region
+                                },
+                                if template.language.is_empty() {
+                                    "默认语言"
+                                } else {
+                                    &template.language
+                                },
+                                template.viewport_width,
+                                template.viewport_height
+                            )),
+                    ),
+            );
+        }
+        let editor = if self.selected_template.is_none()
+            && self.template_form.name.trim().is_empty()
+        {
+            self.empty_panel(
+                "选择左侧模板进行编辑，或点击「新建模板」创建语言、时区、视口与权限策略。",
+                theme,
+            )
+        } else {
+            let form = &self.template_form;
+            div()
                 .flex()
                 .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
-                        .text_size(px(14.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("尚未保存环境模板"),
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("模板名称", theme))
+                                .child(self.text_field_box(
+                                    "template-name",
+                                    &form.name,
+                                    Field::TemplateName,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("地区", theme))
+                                .child(self.text_field_box(
+                                    "template-region",
+                                    &form.region,
+                                    Field::TemplateRegion,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        ),
                 )
-                .child(div().text_size(px(11.5)).text_color(theme.muted).child(
-                    "Linux 版本暂未提供语言时区与视口模板编辑；向导第 1 步使用默认启动设置。",
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("语言（--lang）", theme))
+                                .child(self.text_field_box(
+                                    "template-language",
+                                    &form.language,
+                                    Field::TemplateLanguage,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("时区（TZ）", theme))
+                                .child(self.text_field_box(
+                                    "template-timezone",
+                                    &form.timezone,
+                                    Field::TemplateTimezone,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("窗口宽度", theme))
+                                .child(self.text_field_box(
+                                    "template-width",
+                                    &form.viewport_width,
+                                    Field::TemplateViewportWidth,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(self.label("窗口高度", theme))
+                                .child(self.text_field_box(
+                                    "template-height",
+                                    &form.viewport_height,
+                                    Field::TemplateViewportHeight,
+                                    36.,
+                                    theme,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(self.label("网站权限", theme))
+                        .child(self.template_permission_row(
+                            0,
+                            "通知",
+                            form.notifications,
+                            theme,
+                            cx,
+                        ))
+                        .child(self.template_permission_row(1, "定位", form.geolocation, theme, cx))
+                        .child(self.template_permission_row(2, "摄像头", form.camera, theme, cx))
+                        .child(self.template_permission_row(
+                            3,
+                            "麦克风",
+                            form.microphone,
+                            theme,
+                            cx,
+                        ))
+                        .child(self.template_permission_row(
+                            4,
+                            "剪贴板",
+                            form.clipboard,
+                            theme,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .when_some(form.id, |row, id| {
+                            row.child(self.button(
+                                "apply-template",
+                                "应用为默认 (Ctrl+Enter)",
+                                false,
+                                Action::ApplyTemplate(id),
+                                theme,
+                                cx,
+                            ))
+                            .child(self.button(
+                                "delete-template",
+                                "删除",
+                                false,
+                                Action::DeleteTemplate(id),
+                                theme,
+                                cx,
+                            ))
+                        })
+                        .child(self.button(
+                            "save-template",
+                            "保存模板 (Ctrl+S)",
+                            true,
+                            Action::SaveTemplate,
+                            theme,
+                            cx,
+                        )),
+                )
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_h(px(0.))
             .px(px(26.))
             .py(px(20.))
             .child(header)
-            .child(empty)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .gap_4()
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!(
+                                        "环境模板（{}）",
+                                        self.snapshot.templates.len()
+                                    )),
+                            )
+                            .child(list),
+                    )
+                    .child(
+                        div()
+                            .id("template-editor")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(editor),
+                    ),
+            )
+    }
+
+    fn template_permission_row(
+        &self,
+        index: usize,
+        label: &'static str,
+        allowed: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py(px(7.))
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(if allowed {
+                                "允许站点使用"
+                            } else {
+                                "拒绝站点使用"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("template-permission-{index}")))
+                    .w(px(34.))
+                    .h(px(18.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if allowed { theme.accent } else { theme.border })
+                    .p(px(2.))
+                    .flex()
+                    .cursor_pointer()
+                    .when(allowed, |row| row.justify_end())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::ToggleTemplatePermission(index), window, cx)
+                        }),
+                    )
+                    .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(rgb(0xffffff))),
+            )
     }
 
     fn render_status_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -2647,6 +3099,7 @@ impl Console {
             menu = menu.child(
                 div()
                     .id(SharedString::from(format!("theme-menu-{index}")))
+                    .relative()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -2662,14 +3115,413 @@ impl Console {
                     .text_size(px(11.5))
                     .text_color(if selected { theme.accent } else { theme.text })
                     .hover(move |style| style.bg(theme.card_hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.on_action(Action::SelectTheme(index), window, cx)
-                    }))
                     .child(div().w(px(12.)).child(if selected { "✓" } else { "" }))
-                    .child(mode.label()),
+                    .child(mode.label())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("theme-menu-hit-{index}")))
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.on_action(Action::SelectTheme(index), window, cx)
+                                }),
+                            ),
+                    ),
             );
         }
         menu
+    }
+
+    fn render_update_popup(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let check = self.update.check.as_ref();
+        let available = check.is_some_and(|check| check.available);
+        let version = self
+            .update
+            .available_version()
+            .unwrap_or(crate::VERSION)
+            .to_string();
+        let has_asset = check.and_then(|check| check.asset.as_ref()).is_some();
+        let can_install = has_asset && crate::update::appimage_path().is_some();
+        let (action, action_label, action_enabled) = match self.update.phase {
+            UpdatePhase::Checking => (Action::CheckUpdate, "正在检查…", false),
+            UpdatePhase::Downloading => (Action::InstallUpdate, "正在下载…", false),
+            UpdatePhase::Ready => (Action::RestartUpdate, "立即重启", true),
+            UpdatePhase::Available if can_install => (Action::InstallUpdate, "立即更新", true),
+            UpdatePhase::Available => (Action::OpenUpdateDownload, "手动下载", true),
+            UpdatePhase::Failed | UpdatePhase::UpToDate | UpdatePhase::Idle => {
+                if self.update.phase == UpdatePhase::Failed && can_install {
+                    (Action::InstallUpdate, "重试更新", true)
+                } else {
+                    (Action::CheckUpdate, "检查更新", true)
+                }
+            }
+        };
+        let notes = check
+            .map(crate::update::release_notes_text)
+            .unwrap_or_else(|| {
+                if self.update.busy() {
+                    "正在获取版本说明…".into()
+                } else {
+                    "检查更新后可查看当前版本说明。".into()
+                }
+            });
+        let status_color = if self.update.error {
+            theme.danger
+        } else if available {
+            theme.accent
+        } else {
+            theme.secondary
+        };
+        let last_check = self
+            .update
+            .last_check
+            .clone()
+            .map(|value| format!("上次检查：{value}"))
+            .unwrap_or_else(|| "尚未检查更新".into());
+
+        let header = div()
+            .h(px(48.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .border_b_2()
+                    .border_color(theme.accent)
+                    .text_size(px(13.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("版本与更新中心"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.secondary)
+                            .child("自动检测更新"),
+                    )
+                    .child(self.toggle_control(
+                        self.snapshot.settings.check_for_app_updates,
+                        Action::ToggleAutoUpdate,
+                        theme,
+                        cx,
+                    )),
+            );
+
+        let mut action_button = div()
+            .id("update-action")
+            .h(px(30.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(if action_enabled {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(if action_enabled {
+                theme.accent
+            } else {
+                theme.muted
+            })
+            .child(action_label);
+        if action_enabled {
+            action_button = action_button
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.accent_soft))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.on_action(action.clone(), window, cx)
+                    }),
+                );
+        }
+
+        let main_card = div()
+            .mx(px(14.))
+            .mt(px(12.))
+            .rounded(px(9.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(if available {
+                theme.accent
+            } else {
+                theme.border
+            })
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(58.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(if available {
+                        theme.accent_soft
+                    } else {
+                        theme.muted_bg
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(27.))
+                            .h(px(27.))
+                            .rounded(px(8.))
+                            .bg(theme.accent)
+                            .text_size(px(15.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("Y"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(if available {
+                                                theme.accent
+                                            } else {
+                                                theme.text
+                                            })
+                                            .child(format!("YTray v{version}")),
+                                    )
+                                    .when(available, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(theme.card)
+                                                .text_size(px(9.5))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.accent)
+                                                .child("新版本"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(2.))
+                                    .text_size(px(11.))
+                                    .text_color(status_color)
+                                    .truncate()
+                                    .child(self.update.status.clone()),
+                            ),
+                    )
+                    .child(action_button),
+            )
+            .child(
+                div()
+                    .id("update-notes-scroll")
+                    .min_h(px(70.))
+                    .max_h(px(150.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(11.5))
+                    .line_height(px(19.))
+                    .text_color(theme.secondary)
+                    .child(notes),
+            )
+            .child(
+                div()
+                    .h(px(38.))
+                    .mx_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(10.))
+                            .text_color(theme.muted)
+                            .child(last_check),
+                    )
+                    .when(
+                        check.and_then(|check| check.notes_url.as_ref()).is_some(),
+                        |row| {
+                            row.child(self.compact_button(
+                                "update-notes",
+                                "完整说明",
+                                false,
+                                Action::OpenUpdateNotes,
+                                theme,
+                                cx,
+                            ))
+                        },
+                    )
+                    .child(div().w(px(6.)))
+                    .child(self.compact_button(
+                        "update-download",
+                        "手动下载",
+                        false,
+                        Action::OpenUpdateDownload,
+                        theme,
+                        cx,
+                    )),
+            );
+
+        let mut progress = div().flex().flex_col();
+        if let Some(value) = self.update.progress {
+            let ratio = if value.total == 0 {
+                0.0
+            } else {
+                (value.downloaded as f32 / value.total as f32).clamp(0.0, 1.0)
+            };
+            progress = progress
+                .mx(px(14.))
+                .mt(px(10.))
+                .p_3()
+                .rounded(px(9.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card)
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child("下载与校验"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child(format!("{:.0}%", ratio * 100.0)),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(theme.muted_bg)
+                        .child(
+                            div()
+                                .h(px(6.))
+                                .w(px(400.0 * ratio))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.secondary)
+                        .child(self.update.status.clone()),
+                );
+        }
+
+        let extension = div()
+            .mx(px(14.))
+            .mt(px(10.))
+            .mb(px(14.))
+            .p_3()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .w(px(27.))
+                    .h(px(27.))
+                    .rounded(px(8.))
+                    .bg(theme.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(0xffffff))
+                    .child("Y"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Yakit Browser Agent"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(format!(
+                                "本地插件 {} 个 · 在「插件」页导入与管理",
+                                self.snapshot.plugins.len()
+                            )),
+                    ),
+            )
+            .child(self.compact_button(
+                "update-plugins",
+                "管理插件",
+                false,
+                Action::OpenPage(Page::Plugins),
+                theme,
+                cx,
+            ));
+
+        div()
+            .absolute()
+            .top(px(54.))
+            .left(px(184.))
+            .w(px(428.))
+            .max_h(px(650.))
+            .rounded(px(12.))
+            .overflow_hidden()
+            .bg(theme.card)
+            .border_1()
+            .border_color(theme.window_border)
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(main_card)
+            .child(progress)
+            .child(extension)
     }
 
     fn render_wizard(&mut self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -2750,9 +3602,12 @@ impl Console {
                     .text_size(px(12.))
                     .text_color(theme.secondary)
                     .hover(move |style| style.bg(theme.danger).text_color(rgb(0xffffff)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.on_action(Action::CloseOverlay, window, cx)
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.on_action(Action::CloseOverlay, window, cx)
+                        }),
+                    )
                     .child("✕"),
             )
     }
@@ -2884,6 +3739,71 @@ impl Console {
             .child(body)
     }
 
+    fn wizard_template_row(
+        &self,
+        index: usize,
+        title: &str,
+        detail: &str,
+        selected: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("wizard-template-{index}")))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .h(px(36.))
+            .rounded_md()
+            .border_1()
+            .border_color(if selected { theme.accent } else { theme.border })
+            .bg(if selected {
+                theme.accent_soft
+            } else {
+                theme.input
+            })
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.on_action(Action::SelectDialogTemplate(index), window, cx)
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme.muted)
+                            .child(detail.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if selected { theme.accent } else { theme.border })
+                    .p(px(3.))
+                    .child(div().size_full().rounded_full().bg(if selected {
+                        theme.accent
+                    } else {
+                        theme.input
+                    })),
+            )
+    }
+
     fn wizard_runtime_step(
         &self,
         dialog: &super::NewDialog,
@@ -2915,9 +3835,12 @@ impl Console {
                         theme.input
                     })
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.on_action(Action::SelectDialogRuntime(index), window, cx)
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(Action::SelectDialogRuntime(index), window, cx)
+                        }),
+                    )
                     .child(self.browser_mark())
                     .child(
                         div()
@@ -2955,21 +3878,46 @@ impl Console {
             .flex_col()
             .gap_3()
             .child(self.label("环境模板", theme))
-            .child(
-                div()
-                    .h(px(36.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.input)
-                    .text_size(px(11.5))
-                    .child("默认启动设置")
-                    .child(div().text_size(px(10.)).text_color(theme.muted).child("▾")),
-            )
+            .child({
+                let mut list = div().flex().flex_col().gap_1();
+                list = list.child(self.wizard_template_row(
+                    0,
+                    "默认启动设置",
+                    "语言、时区、视口与权限使用设置页的值",
+                    dialog.template == 0,
+                    theme,
+                    cx,
+                ));
+                for (index, template) in self.snapshot.templates.iter().enumerate() {
+                    list = list.child(self.wizard_template_row(
+                        index + 1,
+                        &template.name,
+                        &format!(
+                            "{} · {} · {}×{}",
+                            template.language,
+                            if template.timezone.is_empty() {
+                                "系统时区"
+                            } else {
+                                template.timezone.as_str()
+                            },
+                            template.viewport_width,
+                            template.viewport_height
+                        ),
+                        dialog.template == index + 1,
+                        theme,
+                        cx,
+                    ));
+                }
+                if self.snapshot.templates.is_empty() {
+                    list = list.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(theme.muted)
+                            .child("还没有模板，可在「环境模板」页新建"),
+                    );
+                }
+                list
+            })
             .child(self.label("选择本次使用的浏览器", theme))
             .child(list)
             .child(self.label("本次实例数据", theme))
@@ -3089,9 +4037,12 @@ impl Console {
                             .text_size(px(10.5))
                             .child(if on { "☑" } else { "☐" })
                             .child(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.on_action(Action::ToggleDialogOption(index), window, cx)
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.on_action(Action::ToggleDialogOption(index), window, cx)
+                                }),
+                            )
                     }),
                 ),
             )
@@ -3151,9 +4102,12 @@ impl Console {
                         .rounded_md()
                         .cursor_pointer()
                         .hover(move |style| style.bg(theme.card_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.on_action(Action::ToggleDialogPlugin(plugin_id), window, cx)
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.on_action(Action::ToggleDialogPlugin(plugin_id), window, cx)
+                            }),
+                        )
                         .child(
                             div()
                                 .text_size(px(13.))
@@ -3210,7 +4164,15 @@ impl Console {
                     })
                     .unwrap_or_else(|| "未选择".into()),
             ),
-            ("环境模板", "默认启动设置".into()),
+            (
+                "环境模板",
+                dialog
+                    .template
+                    .checked_sub(1)
+                    .and_then(|index| self.snapshot.templates.get(index))
+                    .map(|template| template.name.clone())
+                    .unwrap_or_else(|| "默认启动设置".into()),
+            ),
             (
                 "网络",
                 if dialog.proxy == 0 {
@@ -3476,6 +4438,7 @@ impl Console {
         };
         div()
             .id(SharedString::from(format!("field-{id}")))
+            .relative()
             .mt_1()
             .h(px(height))
             .px_3()
@@ -3495,6 +4458,22 @@ impl Console {
                 }),
             )
             .child(display)
+            .child(
+                div()
+                    .id(SharedString::from(format!("field-hit-{id}")))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus = Some(field);
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
+                    ),
+            )
     }
 
     fn text_area(
@@ -3547,8 +4526,10 @@ impl Console {
         } else {
             theme.card_hover
         };
+        let action_overlay = action.clone();
         div()
             .id(SharedString::from(format!("button-{id}")))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -3563,10 +4544,25 @@ impl Console {
             .text_size(px(12.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .hover(move |style| style.bg(hover_bg))
-            .on_click(
+            .on_mouse_down(
+                MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.on_action(action.clone(), window, cx)),
             )
             .child(label)
+            .child(
+                div()
+                    .id(SharedString::from(format!("button-hit-{id}")))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.on_action(action_overlay.clone(), window, cx)
+                        }),
+                    ),
+            )
     }
 
     fn compact_button(
@@ -3580,6 +4576,7 @@ impl Console {
     ) -> Stateful<Div> {
         div()
             .id(SharedString::from(format!("compact-{id}")))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -3600,10 +4597,8 @@ impl Console {
                     theme.card_hover
                 })
             })
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.on_action(action.clone(), window, cx)),
-            )
             .child(label.to_string())
+            .child(self.action_overlay(format!("compact-hit-{id}"), action, cx))
     }
 
     fn small_action(
@@ -3626,13 +4621,14 @@ impl Console {
     fn icon_button(
         &self,
         id: &'static str,
-        glyph: &'static str,
+        _glyph: &'static str,
         action: Action,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         div()
             .id(SharedString::from(format!("icon-{id}")))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -3640,13 +4636,16 @@ impl Console {
             .h(px(22.))
             .rounded_md()
             .cursor_pointer()
-            .text_size(px(13.))
             .text_color(theme.secondary)
             .hover(move |style| style.bg(theme.card_hover))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.on_action(action.clone(), window, cx)),
+            .child(
+                svg()
+                    .path(self.icon_path("nav", id))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .text_color(theme.secondary),
             )
-            .child(glyph)
+            .child(self.action_overlay(format!("icon-hit-{id}"), action, cx))
     }
 
     fn toggle_control(
@@ -3661,6 +4660,7 @@ impl Console {
                 "toggle-{:?}-{on}",
                 std::mem::discriminant(&action)
             )))
+            .relative()
             .w(px(34.))
             .h(px(18.))
             .flex_shrink_0()
@@ -3670,10 +4670,30 @@ impl Console {
             .flex()
             .cursor_pointer()
             .when(on, |row| row.justify_end())
-            .on_click(
+            .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(rgb(0xffffff)))
+            .child(self.action_overlay(
+                format!("toggle-hit-{:?}-{on}", std::mem::discriminant(&action)),
+                action,
+                cx,
+            ))
+    }
+
+    fn action_overlay(
+        &self,
+        id: String,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(id))
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
                 cx.listener(move |this, _, window, cx| this.on_action(action.clone(), window, cx)),
             )
-            .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(rgb(0xffffff)))
     }
 
     fn choice(

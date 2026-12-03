@@ -520,6 +520,29 @@ fn tool_result(value: Value) -> Value {
     })
 }
 
+fn resize_png_preview(
+    png: &[u8],
+    max_dimension: u32,
+) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+    let image = image::load_from_memory(png).map_err(|error| format!("截图解码失败：{error}"))?;
+    let (width, height) = (image.width(), image.height());
+    if width <= max_dimension && height <= max_dimension {
+        return Ok((png.to_vec(), width, height));
+    }
+    let ratio = (f64::from(max_dimension) / f64::from(width.max(height))).clamp(0.01, 1.0);
+    let width = (f64::from(width) * ratio).round().max(1.0) as u32;
+    let height = (f64::from(height) * ratio).round().max(1.0) as u32;
+    let preview = image.resize(width, height, image::imageops::FilterType::Lanczos3);
+    let mut output = Vec::new();
+    preview
+        .write_to(
+            &mut std::io::Cursor::new(&mut output),
+            image::ImageFormat::Png,
+        )
+        .map_err(|error| format!("截图编码失败：{error}"))?;
+    Ok((output, width, height))
+}
+
 fn tool_error(message: &str) -> Value {
     json!({
         "resultType": "complete",
@@ -626,6 +649,15 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                         "screen_available": status.screen_available,
                         "scale": status.scale,
                         "scale_source": status.scale_source,
+                        "image_scale": status.image_scale,
+                        "logical_width": status.logical_width,
+                        "logical_height": status.logical_height,
+                        "pointer": status.pointer.map(|(x, y)| json!({"x": x, "y": y})),
+                        "target": status.target.map(|rect| json!({
+                            "x": rect.x, "y": rect.y,
+                            "width": rect.width, "height": rect.height,
+                        })),
+                        "overlay": "screenshot-annotation",
                         "notes": status.notes,
                         "warnings": status.warnings,
                         "dependencies": notes,
@@ -642,9 +674,46 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 .desktop_mut()
                 .and_then(|desktop| desktop.list_windows())
             {
-                Ok(windows) => tool_result(json!({
-                    "windows": windows.iter().map(window_json).collect::<Vec<_>>(),
-                })),
+                Ok(windows) => {
+                    let mut entries: Vec<Value> = windows.iter().map(window_json).collect();
+                    // Native Wayland Chrome does not appear in AT-SPI on
+                    // GNOME. Managed instances are still addressable through
+                    // Chrome's own DevTools endpoint.
+                    for instance in engine
+                        .instances()
+                        .iter()
+                        .filter(|instance| instance.status == InstanceStatus::Running)
+                    {
+                        if windows
+                            .iter()
+                            .any(|window| window.pid == Some(instance.process_id))
+                        {
+                            continue;
+                        }
+                        let bounds = crate::cdp::preferred_page(instance.debug_port)
+                            .ok()
+                            .and_then(|page| crate::cdp::window_bounds(&page).ok());
+                        let (x, y, width, height) = bounds.unwrap_or((0.0, 0.0, 0.0, 0.0));
+                        let mut entry = json!({
+                            "id": format!("chrome:{}", instance.id),
+                            "title": instance.last_page_title.clone().unwrap_or_else(|| instance.name.clone()),
+                            "app": "Google Chrome (YTray)",
+                            "pid": instance.process_id,
+                            "x": x,
+                            "y": y,
+                            "width": width,
+                            "height": height,
+                            "active": false,
+                            "managed": true,
+                            "debug_port": instance.debug_port,
+                        });
+                        if let Some(url) = &instance.last_page_url {
+                            entry["url"] = json!(url);
+                        }
+                        entries.push(entry);
+                    }
+                    tool_result(json!({ "windows": entries }))
+                }
                 Err(error) => tool_error(&error.to_string()),
             }
         }
@@ -657,27 +726,44 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 .and_then(Value::as_u64)
                 .unwrap_or(1600)
                 .clamp(200, 4096) as u32;
-            match engine.desktop_mut().and_then(|desktop| desktop.capture()) {
-                Ok(capture) => {
-                    if capture.png.len() > MAX_IMAGE_BYTES {
-                        return tool_error("截图超过 8 MiB 上限");
-                    }
-                    use base64::Engine as _;
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(&capture.png);
-                    let _ = max_dimension;
-                    tool_result(json!({
-                        "image_base64": encoded,
-                        "mime_type": "image/png",
-                        "pixel_width": capture.pixel_width,
-                        "pixel_height": capture.pixel_height,
-                        "logical_width": capture.logical_width,
-                        "logical_height": capture.logical_height,
-                        "scale": capture.scale,
-                        "scale_source": capture.scale_source,
-                    }))
-                }
-                Err(error) => tool_error(&error.to_string()),
+            let capture = match engine.desktop_mut().and_then(|desktop| desktop.capture()) {
+                Ok(capture) => capture,
+                Err(error) => return tool_error(&error.to_string()),
+            };
+            let (png, width, height) = match resize_png_preview(&capture.png, max_dimension) {
+                Ok(value) => value,
+                Err(error) => return tool_error(&error),
+            };
+            if png.len() > MAX_IMAGE_BYTES {
+                return tool_error(&format!(
+                    "截图超过 8 MiB 上限（{} 字节，请降低 max_dimension）",
+                    png.len()
+                ));
             }
+            let image_scale = if capture.logical_width > 0 {
+                f64::from(width) / f64::from(capture.logical_width)
+            } else {
+                capture.scale
+            };
+            if let Ok(desktop) = engine.desktop_mut() {
+                desktop.set_image_scale(image_scale);
+            }
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+            tool_result(json!({
+                "image_base64": encoded,
+                "mime_type": "image/png",
+                "pixel_width": width,
+                "pixel_height": height,
+                "original_pixel_width": capture.pixel_width,
+                "original_pixel_height": capture.pixel_height,
+                "logical_width": capture.logical_width,
+                "logical_height": capture.logical_height,
+                "scale": capture.scale,
+                "scale_source": capture.scale_source,
+                "image_scale": image_scale,
+                "coordinate_note": "desktop_click accepts coordinates from this image directly",
+            }))
         }
         "desktop_click" => {
             if let Err(error) = validate_arguments(&arguments, &["x", "y", "button", "count"]) {
@@ -797,6 +883,19 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
             let Some(window_id) = arguments.get("window_id").and_then(Value::as_str) else {
                 return tool_error("window_id is required");
             };
+            if let Some(raw) = window_id.strip_prefix("chrome:") {
+                let Ok(id) = raw.parse::<uuid::Uuid>() else {
+                    return tool_error("managed window id is invalid");
+                };
+                match engine.focus(id) {
+                    Ok(()) => {
+                        return tool_result(
+                            json!({ "status": "activated", "window_id": window_id, "via": "cdp" }),
+                        )
+                    }
+                    Err(error) => return tool_error(&error.to_string()),
+                }
+            }
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.activate(window_id))

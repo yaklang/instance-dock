@@ -350,7 +350,9 @@ impl InputBackend for X11Backend {
     }
 
     fn scroll(&mut self, dy: i32) -> Result<()> {
-        let detail = if dy >= 0 { 5 } else { 4 };
+        // X11: button 4 scrolls up, button 5 scrolls down. `dy` follows the
+        // MCP contract: positive is up.
+        let detail = if dy >= 0 { 4 } else { 5 };
         for _ in 0..dy.unsigned_abs().max(1) {
             self.xtest(XTEST_BUTTON_PRESS, detail, self.root, 0, 0)?;
             self.xtest(XTEST_BUTTON_RELEASE, detail, self.root, 0, 0)?;

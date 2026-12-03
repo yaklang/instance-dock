@@ -319,6 +319,15 @@ pub fn run_command(engine: &Arc<Mutex<Engine>>, command: &Command) -> i32 {
                             "screen_available": status.screen_available,
                             "scale": status.scale,
                             "scale_source": status.scale_source,
+                            "image_scale": status.image_scale,
+                            "logical_width": status.logical_width,
+                            "logical_height": status.logical_height,
+                            "pointer": status.pointer.map(|(x, y)| json!({"x": x, "y": y})),
+                            "target": status.target.map(|rect| json!({
+                                "x": rect.x, "y": rect.y,
+                                "width": rect.width, "height": rect.height,
+                            })),
+                            "overlay": "screenshot-annotation",
                             "notes": status.notes,
                             "warnings": status.warnings,
                             "dependencies": Desktop::dependency_notes(),
@@ -378,6 +387,7 @@ pub fn run_command(engine: &Arc<Mutex<Engine>>, command: &Command) -> i32 {
                             "logical_height": capture.logical_height,
                             "scale": capture.scale,
                             "scale_source": capture.scale_source,
+                            "image_scale": capture.scale,
                         }))
                         .unwrap()
                     );

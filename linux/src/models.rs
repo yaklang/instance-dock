@@ -389,6 +389,70 @@ pub enum LaunchMode {
     Isolated,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplatePermissions {
+    #[serde(default = "default_true")]
+    pub notifications: bool,
+    #[serde(default = "default_true")]
+    pub geolocation: bool,
+    #[serde(default = "default_true")]
+    pub camera: bool,
+    #[serde(default = "default_true")]
+    pub microphone: bool,
+    #[serde(default = "default_true")]
+    pub clipboard: bool,
+}
+
+impl Default for TemplatePermissions {
+    fn default() -> Self {
+        Self {
+            notifications: true,
+            geolocation: true,
+            camera: true,
+            microphone: true,
+            clipboard: true,
+        }
+    }
+}
+
+/// A reusable browser environment: locale, timezone, window size and site
+/// permissions. Applying one copies the values into `LaunchSettings`, so every
+/// instance keeps an immutable record of the template it was launched with.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserTemplate {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub viewport_width: u32,
+    #[serde(default)]
+    pub viewport_height: u32,
+    #[serde(default)]
+    pub permissions: TemplatePermissions,
+    pub created_at: DateTime<Utc>,
+}
+
+impl BrowserTemplate {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            region: String::new(),
+            language: "en-US".into(),
+            timezone: String::new(),
+            viewport_width: 1280,
+            viewport_height: 800,
+            permissions: TemplatePermissions::default(),
+            created_at: Utc::now(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchSettings {
     pub configuration_version: u32,
@@ -411,19 +475,39 @@ pub struct LaunchSettings {
     #[serde(default = "default_true")]
     pub colorize_browser_instances: bool,
     #[serde(default = "default_true")]
+    pub check_for_app_updates: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_true")]
     pub restrict_webrtc: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub ignore_certificate_errors: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub disable_notifications: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub use_test_type: bool,
     #[serde(default)]
     pub plugin_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub template_name: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub viewport_width: u32,
+    #[serde(default)]
+    pub viewport_height: u32,
+    #[serde(default)]
+    pub permissions: TemplatePermissions,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_theme() -> String {
+    "system".into()
 }
 
 impl Default for LaunchSettings {
@@ -440,11 +524,19 @@ impl Default for LaunchSettings {
             proxy_scheme: ProxyScheme::Http,
             additional_flags: String::new(),
             colorize_browser_instances: true,
+            check_for_app_updates: true,
+            theme: "system".into(),
             restrict_webrtc: true,
-            ignore_certificate_errors: false,
-            disable_notifications: false,
-            use_test_type: false,
+            ignore_certificate_errors: true,
+            disable_notifications: true,
+            use_test_type: true,
             plugin_ids: Vec::new(),
+            template_name: String::new(),
+            language: String::new(),
+            timezone: String::new(),
+            viewport_width: 0,
+            viewport_height: 0,
+            permissions: TemplatePermissions::default(),
         }
     }
 }
@@ -555,6 +647,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub proxy_presets: Vec<ProxyPreset>,
     #[serde(default)]
+    pub templates: Vec<BrowserTemplate>,
+    #[serde(default)]
     pub instances: Vec<BrowserInstance>,
     #[serde(default)]
     pub mcp: McpSettings,
@@ -570,6 +664,7 @@ impl Default for PersistedState {
             runtimes: Vec::new(),
             plugins: Vec::new(),
             proxy_presets: Vec::new(),
+            templates: Vec::new(),
             instances: Vec::new(),
             mcp: McpSettings::default(),
             computer_use: ComputerUseSettings::default(),
