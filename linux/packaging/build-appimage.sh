@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build an AppImage: linux/dist/YTray-<version>-<arch>.AppImage
 #
-# The AppImage bundles only YTray. GTK4, libadwaita and the session's desktop
-# portal must already be installed on the target system.
+# The AppImage bundles only YTray. X11/Wayland client libraries and the session's
+# desktop portal must already be installed on the target system.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 

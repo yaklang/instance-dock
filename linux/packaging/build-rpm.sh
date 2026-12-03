@@ -24,9 +24,11 @@ Release:        1%{?dist}
 Summary:        Multi-profile browser instance workbench
 License:        Proprietary
 URL:            https://yaklang.io/ytray/
-Requires:       gtk4
-Requires:       libadwaita
-Requires:       glib2
+Requires:       libX11
+Requires:       libxkbcommon
+Requires:       wayland
+Requires:       fontconfig
+Requires:       freetype
 Recommends:     google-chrome-stable
 
 %description

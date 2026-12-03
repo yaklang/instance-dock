@@ -1,6 +1,6 @@
 # YTray Linux 版技术方案
 
-状态：定稿（MVP 实现以此为准）
+状态：定稿；2026-12-03 UI 方向变更为 GPUI（GTK4 保留为可选构建）
 目标版本：0.3.5 + Linux 平台
 分支：`feat/platform/linux`（从 `origin/main` v0.3.5 切出）
 
@@ -33,7 +33,7 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 | 关注点 | macOS | Windows | Linux 复用方式 |
 | --- | --- | --- | --- |
-| UI | SwiftUI + AppKit，管理台 + 托盘 + Edge Dock | WPF + WinForms，管理台 + 托盘 | GTK4 + libadwaita，管理台 + StatusNotifierItem 托盘 |
+| UI | SwiftUI + AppKit，管理台 + 托盘 + Edge Dock | WPF + WinForms，管理台 + 托盘 | GPUI 0.2.2，管理台 + StatusNotifierItem 托盘 |
 | 状态 | `~/Library/Application Support/YTray/state.json` (0600) | `%LOCALAPPDATA%\YTray\state.json` (ACL) | `$XDG_DATA_HOME/ytray/state.json` (0600) |
 | 启动参数 | `BrowserLauncher.BuildArguments` | 同语义 C# 实现 | 逐项对齐，见 §6 |
 | 调试端口 | 从 1024 起探测可用端口 | 同上 | 同上 |
@@ -68,13 +68,15 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 ## 3. 技术选型
 
-结论：**Rust + GTK4 + libadwaita**，托盘用 StatusNotifierItem（`ksni`），不引入 Web 运行时。
+结论：**Rust + GPUI 0.2.2**，托盘用 StatusNotifierItem（`ksni`），不引入 Web 运行时。
+GTK4 控制台保留为 `--no-default-features --features gui` 的备用构建，不再是默认入口。
 
 候选对比：
 
 | 方案 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- |
-| Rust + GTK4/libadwaita | 原生外观；无 WebKit 依赖；二进制小；AppImage/deb/rpm 成熟；GTK4 4.10 在 Ubuntu 24.04 可用 | GTK 版本耦合；托盘需 SNI（GNOME 需扩展） | 采用 |
+| Rust + GPUI 0.2.2 | 与 muxterm 同栈；GPU 渲染；无 GTK 版本耦合；X11/Wayland 同一套代码 | 无内置文本输入，需要自建按键处理；依赖较新 | 采用 |
+| Rust + GTK4/libadwaita | 原生外观；无 WebKit 依赖 | GTK 版本耦合；与 Windows 版视觉差距大 | 保留为可选 |
 | Rust + Tauri | 前端复用容易 | 依赖 WebKitGTK；AppImage 需打包 WebKit；内存占用高；与现有原生实现风格不一致 | 否 |
 | Qt6 + C++ | 原生、AppImage 友好 | 仓库无 C++ 基础设施；Qt6 在 CI 镜像需额外安装；开发效率低 | 否 |
 | Electron | UI 最快 | 100MB+；与两端「原生小包」定位冲突；托盘/更新复杂 | 否 |
@@ -83,7 +85,9 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 关键依赖（均已验证可获取）：
 
-- `gtk4 0.9`（features `v4_10`）、`libadwaita 0.7`（features `v1_4`）：兼容 Ubuntu 24.04。
+- `gpui 0.2.2`：默认 GUI；Linux 走 X11 或 Wayland。
+- `vendor/xattr` + `[patch.crates-io]`：修复 `gpui_http_client → zed-async-tar → xattr 0.2.3` 在 Linux 使用 `ENOATTR` 的编译错误。
+- `gtk4 0.9`、`libadwaita 0.7`：仅 `gui` feature 使用。
 - `ksni 0.2`：StatusNotifierItem，纯 D-Bus，不依赖 libappindicator。
 - `x11rb 0.13`（`xtest`、`randr`）：X11 输入、截图、窗口枚举。
 - `zbus 5`（`blocking`）：xdg-desktop-portal 与 AT-SPI。
@@ -92,13 +96,13 @@ Linux 版对齐 macOS / Windows 的核心能力：
 - `zip 4`、`sha2`：插件安装与校验。
 - `image 0.25`（`png`）：X11 截图编码。
 
-UI 线程模型：GTK 主线程负责界面；浏览器启动、缩略图、MCP、桌面操作都在工作线程，通过 `glib::MainContext::channel`/`idle_add` 回到 UI。共享状态用 `Arc<Mutex<Engine>>`，锁内不做阻塞等待。
+UI 线程模型：GPUI 主线程负责界面；每秒 `tick`、12 拍缩略图、启动/停止、MCP 与桌面操作都在工作线程，通过 `mpsc` + `cx.spawn` 回到 UI。共享状态用 `Arc<Mutex<Engine>>`，锁内不做阻塞等待。
 
 ## 4. 目录结构
 
 ```text
 linux/
-  Cargo.toml                 # 单 crate，lib + bin；gui feature 控制 GTK 依赖
+  Cargo.toml                 # 单 crate，lib + bin；默认 gpui，gui feature 控制 GTK 依赖
   src/
     lib.rs                   # 对外导出
     paths.rs                 # XDG 路径、目录创建、0600
@@ -121,7 +125,8 @@ linux/
       uinput.rs              # /dev/uinput 虚拟键鼠
       portal.rs              # Screenshot portal
       atspi.rs               # 窗口枚举
-    bin/ytray.rs             # GTK4 入口
+    bin/ytray_gpui.rs        # GPUI 入口（默认）
+    bin/ytray.rs             # GTK4 备用入口
     ui/
       mod.rs                 # 主窗口、列表、创建对话框、设置
       tray.rs                # StatusNotifierItem
@@ -349,10 +354,10 @@ X-GNOME-Autostart-enabled=true
 - `ytray-<version>-1.<arch>.rpm`
 - `YTray-<version>-<arch>.AppImage`
 
-- AppImage：`appimagetool` + AppDir；内含二进制、desktop、图标。GTK4/libadwaita 由系统提供（AppImage 不打包 GTK，避免与宿主主题冲突），文档写明最低版本。实测产物 4.2 MB，`--version` 正常。
-- deb：`dpkg-deb` 手工组装 `DEBIAN/control`，依赖 `libc6 (>= 2.39)`、`libgtk-4-1`、`libadwaita-1-0`。
-- rpm：`rpmbuild -bb`，`Requires: gtk4, libadwaita, glib2`。实测产物 3.0 MB，文件清单与依赖正确。
-- CI `.github/workflows/linux.yml`：ubuntu-24.04，安装 GTK4/libadwaita 与 X11 开发包，跑 `cargo fmt --check`、`cargo clippy --all-targets -D warnings`、`cargo test --no-default-features`，用 Xvfb + Chrome for Testing 跑集成测试，构建三种包、校验 desktop/metainfo 并上传 artifact。
+- AppImage：`appimagetool` + AppDir；内含二进制、desktop、图标。X11/Wayland 客户端库由系统提供。
+- deb：`dpkg-deb` 手工组装 `DEBIAN/control`，依赖 `libc6`、`libx11-6`、`libxkbcommon0`、`libwayland-client0`、`libfontconfig1`、`libfreetype6`。
+- rpm：`rpmbuild -bb`，`Requires: libX11, libxkbcommon, wayland, fontconfig, freetype`。
+- CI `.github/workflows/linux.yml`：ubuntu-24.04，安装 X11/Wayland/字体开发包，跑 `cargo fmt --check`、`cargo clippy --all-targets -D warnings`、`cargo test --no-default-features`，用 Xvfb + Chrome for Testing 跑集成测试，构建三种包、校验 desktop/metainfo 并上传 artifact。
 
 ## 13. 测试计划
 
