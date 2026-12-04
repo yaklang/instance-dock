@@ -1,7 +1,7 @@
 //! YTray for Linux: isolated browser instance workbench.
 //!
 //! The crate is split so that the whole product core (instances, MCP, extension
-//! handling, desktop control) can be built and tested without GTK.
+//! handling, desktop control) can be built and tested without a display.
 
 pub mod autostart;
 pub mod cdp;

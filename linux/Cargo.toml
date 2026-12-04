@@ -12,24 +12,14 @@ autobins = false
 name = "ytray_core"
 path = "src/lib.rs"
 
-[[example]]
-name = "input_probe"
-required-features = ["gui"]
-
 [[bin]]
 name = "ytray"
 path = "src/bin/ytray_gpui.rs"
 required-features = ["gpui"]
 
-[[bin]]
-name = "ytray-gtk"
-path = "src/bin/ytray.rs"
-required-features = ["gui"]
-
 [features]
 default = ["gpui"]
 gpui = ["dep:gpui", "dep:ksni"]
-gui = ["dep:gtk4", "dep:libadwaita", "dep:ksni"]
 
 [dependencies]
 anyhow = "1"
@@ -54,8 +44,6 @@ x11rb = { version = "0.13", features = ["xtest", "randr"] }
 xkbcommon = "0.8"
 zbus = { version = "5", features = ["blocking"] }
 
-gtk4 = { version = "0.9", default-features = false, features = ["v4_10"], optional = true }
-libadwaita = { version = "0.7", default-features = false, features = ["v1_4"], optional = true }
 ksni = { version = "0.2", optional = true }
 gpui = { version = "0.2.2", optional = true }
 

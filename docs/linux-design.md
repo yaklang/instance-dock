@@ -1,6 +1,6 @@
 # YTray Linux 版技术方案
 
-状态：定稿；2026-12-03 UI 方向变更为 GPUI（GTK4 保留为可选构建）
+状态：定稿；UI 使用 GPUI 0.2.2
 目标版本：0.3.5 + Linux 平台
 分支：`feat/platform/linux`（从 `origin/main` v0.3.5 切出）
 
@@ -68,15 +68,13 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 ## 3. 技术选型
 
-结论：**Rust + GPUI 0.2.2**，托盘用 StatusNotifierItem（`ksni`），不引入 Web 运行时。
-GTK4 控制台保留为 `--no-default-features --features gui` 的备用构建，不再是默认入口。
+结论：**Rust + GPUI 0.2.2**，托盘用 StatusNotifierItem（`ksni`），不引入 Web 运行时。GPUI 是唯一 GUI 入口。
 
 候选对比：
 
 | 方案 | 优点 | 缺点 | 结论 |
 | --- | --- | --- | --- |
 | Rust + GPUI 0.2.2 | 与 muxterm 同栈；GPU 渲染；无 GTK 版本耦合；X11/Wayland 同一套代码 | 无内置文本输入，需要自建按键处理；依赖较新 | 采用 |
-| Rust + GTK4/libadwaita | 原生外观；无 WebKit 依赖 | GTK 版本耦合；与 Windows 版视觉差距大 | 保留为可选 |
 | Rust + Tauri | 前端复用容易 | 依赖 WebKitGTK；AppImage 需打包 WebKit；内存占用高；与现有原生实现风格不一致 | 否 |
 | Qt6 + C++ | 原生、AppImage 友好 | 仓库无 C++ 基础设施；Qt6 在 CI 镜像需额外安装；开发效率低 | 否 |
 | Electron | UI 最快 | 100MB+；与两端「原生小包」定位冲突；托盘/更新复杂 | 否 |
@@ -87,7 +85,6 @@ GTK4 控制台保留为 `--no-default-features --features gui` 的备用构建�
 
 - `gpui 0.2.2`：默认 GUI；Linux 走 X11 或 Wayland。
 - `vendor/xattr` + `[patch.crates-io]`：修复 `gpui_http_client → zed-async-tar → xattr 0.2.3` 在 Linux 使用 `ENOATTR` 的编译错误。
-- `gtk4 0.9`、`libadwaita 0.7`：仅 `gui` feature 使用。
 - `ksni 0.2`：StatusNotifierItem，纯 D-Bus，不依赖 libappindicator。
 - `x11rb 0.13`（`xtest`、`randr`）：X11 输入、截图、窗口枚举。
 - `zbus 5`（`blocking`）：xdg-desktop-portal 与 AT-SPI。
@@ -102,7 +99,7 @@ UI 线程模型：GPUI 主线程负责界面；每秒 `tick`、12 拍缩略图�
 
 ```text
 linux/
-  Cargo.toml                 # 单 crate，lib + bin；默认 gpui，gui feature 控制 GTK 依赖
+  Cargo.toml                 # 单 crate，lib + GPUI bin
   src/
     lib.rs                   # 对外导出
     paths.rs                 # XDG 路径、目录创建、0600
@@ -125,11 +122,8 @@ linux/
       uinput.rs              # /dev/uinput 虚拟键鼠
       portal.rs              # Screenshot portal
       atspi.rs               # 窗口枚举
-    bin/ytray_gpui.rs        # GPUI 入口（默认）
-    bin/ytray.rs             # GTK4 备用入口
-    ui/
-      mod.rs                 # 主窗口、列表、创建对话框、设置
-      tray.rs                # StatusNotifierItem
+    bin/ytray_gpui.rs        # GPUI 入口
+    gpui_ui/                 # 主窗口、页面、主题、图标、托盘
   packaging/
     io.yaklang.ytray.desktop
     io.yaklang.ytray.metainfo.xml
@@ -388,7 +382,7 @@ X-GNOME-Autostart-enabled=true
 
 - uinput：只发 `UI_DEV_CREATE` 会返回 `EINVAL`。必须先用 `UI_DEV_SETUP`（`0x405c5503`）提交 `UinputSetup`，再 `UI_DEV_CREATE`。修复后 GNOME 下虚拟键盘/鼠标创建成功。
 - 键位：X11 后端除字符键外还支持命名修饰键 `super` / `meta` / `win` / `cmd`、`ctrl`、`alt`、`shift`。
-- 缩略图改为 PNG。部分最小安装缺少 gdk-pixbuf JPEG loader，GTK 无法显示 JPEG 缩略图。UI 用 `image` crate 解码后交给 `gdk::MemoryTexture`，不依赖 loader。
+- 缩略图改为 PNG。部分最小安装缺少 gdk-pixbuf JPEG loader。UI 用 `image` crate 解码后交给 GPUI。
 - MCP `open_browser_instance` 改为非阻塞：立即返回 `launch_status: "starting"`，启动完成在后台线程执行，避免客户端等待浏览器冷启动超时。
 - 启动后等待页面 URL 非空（最多 8 秒），修复新实例首帧标题/URL 为空。
 - GUI 先启动 MCP 再刷新界面，避免状态栏长期显示“未运行”。新建实例对话框固定 620px 高度，否则字段被裁切。
@@ -404,7 +398,6 @@ X-GNOME-Autostart-enabled=true
 
 ## 14. 风险与后续
 
-- GTK 版本：Ubuntu 24.04 是 4.14 / libadwaita 1.5，功能按 4.10 / 1.4 写；更新系统按需升级。
 - GNOME 默认不显示 SNI 托盘，需要 AppIndicator 扩展；应用仍可通过主窗口使用。
 - Wayland 焦点受合成器策略限制；绝对坐标已用 uinput 绝对设备解决。
 - Wayland 文本注入按 US 键位发送，非 US 布局与输入法会改变字符。需要布局感知映射或剪贴板粘贴后才能通用。

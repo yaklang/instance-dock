@@ -218,13 +218,6 @@ cargo build --release --manifest-path linux/Cargo.toml
 
 GUI 默认使用 GPUI。Linux 界面按 Windows WPF 对齐：实例列表/创建/启停、历史恢复、窗口最小化/最大化/关闭、环境模板（语言、时区、视口、权限）、网络与代理、插件、MCP、电脑控制和设置。环境模板保存在 `state.json`，编辑页支持 Ctrl+S 保存、Ctrl+Enter 应用为默认。
 
-旧的 GTK4 控制台保留为可选构建：
-
-```bash
-cargo build --manifest-path linux/Cargo.toml --no-default-features --features gui
-./linux/target/release/ytray-gtk
-```
-
 无显示环境运行单元测试：
 
 ```bash
