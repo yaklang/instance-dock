@@ -3,7 +3,21 @@ name: Windows
 on:
   push:
     branches: [main]
+    paths: &windows_paths
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'script/test-windows-*.py'
+      - 'script/fixtures/*.cs'
+      # Shared inputs to the desktop build and its bundled extension.
+      - 'VERSION'
+      - 'assets/app-icon/**'
+      - 'resources/updates/**'
+      - 'script/*-app-icons.*'
+      - 'browser-extension/**'
+      - 'script/prepare-yakit-browser-agent.mjs'
+      - '.github/actions/setup-browser-extension/**'
   pull_request:
+    paths: *windows_paths
   workflow_dispatch:
 
 permissions:
