@@ -138,6 +138,7 @@ namespace YTray.Core
         public void StopMcpService() => _mcpServer.Stop();
 
         internal string? BrowserUseConfiguration => _browserUse?.ConfigurationJSON;
+        internal BrowserUse.BrowserUseServer? BrowserWorkflow => _browserUse;
         internal string BrowserUseEndpoint => "http://127.0.0.1:" + BrowserUse.BrowserUseServer.Port + "/browser/mcp";
 
         internal void SetBrowserUseEnabled(bool enabled)
@@ -748,6 +749,15 @@ namespace YTray.Core
                 ? WindowEnum.FindSingleVisibleBrowserWindow(instance.ProcessID) : IntPtr.Zero;
         }
 
+        internal int ResolveBrowserUseDebugPort(Guid instanceId)
+        {
+            var instance = RunningInstances.FirstOrDefault(item => item.Id == instanceId && !item.IsStopping);
+            if (instance == null || !IsExpectedInstanceProcess(instance)
+                || TcpListenerProcess.FindOwnerProcessId(instance.DebugPort) != instance.ProcessID)
+                throw new BrowserUse.BrowserUseException("preview_unavailable", "当前浏览器实例的预览连接已断开。");
+            return instance.DebugPort;
+        }
+
         public void SaveSettings() => Save();
 
         public BrowserEngineTarget DefaultBrowserEngine => Settings.EngineTarget?.Clone()
@@ -950,7 +960,7 @@ namespace YTray.Core
                 var result = BrowserLauncher.Launch(runtime, mode, configuration, selectedPlugins,
                     ApplicationDirectory, Instances.Count + 1, badge, restoring,
                     configuredPlugins: Plugins.ToList(), profileRoot: ResolveProfileRoot(configuration),
-                    browserUseEnrollment: IssueBrowserUseEnrollment);
+                    browserUseEnrollment: IssueBrowserUseEnrollment, startInBackground: browserUse);
                 if (_launches.TryGetValue(result.Instance.Id, out var previousLaunch))
                 {
                     _launches.Remove(result.Instance.Id);
@@ -1206,7 +1216,7 @@ namespace YTray.Core
                     var owner = TcpListenerProcess.FindOwnerProcessId(instance.DebugPort);
                     if (!IsExpectedInstanceProcess(instance) || (owner != instance.ProcessID && !TryAdoptDebugPortProcess(instance)))
                         throw new YTrayException(YTrayError.LaunchFailed, "浏览器调试端口与启动实例不匹配");
-                    await launch.InitializeEnvironmentAsync();
+                    if (!browserUse) await launch.InitializeEnvironmentAsync();
                 }
                 catch (Exception error)
                 {
@@ -1231,6 +1241,28 @@ namespace YTray.Core
                 catch (ExtensionLoadingException ex)
                 {
                     await RecoverExtensionLaunchAsync(launch, token, runtime, configuration, plugins, restoring, ex, browserUse);
+                    return;
+                }
+                if (!IsCurrentLaunch(launch, token)) return;
+            }
+
+            if (browserUse && launch.DeferredStartupURL is string bootstrap)
+            {
+                try
+                {
+                    Task OpenBootstrap() => CreateBrowserStartupTabAsync(launch, token, bootstrap, background: true);
+                    if (configuration.Environment?.RequiresPageEmulation == true)
+                        await launch.InitializeEnvironmentAsync(OpenBootstrap);
+                    else
+                        await OpenBootstrap();
+                }
+                catch (Exception error)
+                {
+                    if (IsCurrentLaunch(launch, token))
+                    {
+                        await DiscardIncompleteLaunchAsync(launch, configuration, restoring);
+                        FinishLaunchFailure(error, token);
+                    }
                     return;
                 }
                 if (!IsCurrentLaunch(launch, token)) return;
@@ -1279,26 +1311,17 @@ namespace YTray.Core
                 ? (!string.IsNullOrEmpty(restoreURL) ? restoreURL : instance.StartURL)
                 : (usesProxyAuth ? instance.StartURL : null));
 
-            if (!string.IsNullOrEmpty(navigationTarget))
+            if (!browserUse && !string.IsNullOrEmpty(navigationTarget))
             {
                 try
                 {
                     if (usesProxyAuth) await Task.Delay(900);
                     if (!IsCurrentLaunch(launch, token)) return;
-                    if (browserUse || configuration.Environment != null)
+                    if (configuration.Environment != null)
                     {
                         // The launch tab can be replaced during Chromium's first run. Give the
                         // extension bootstrap its own target and wait for its native connection.
-                        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                        using var browser = new BrowserDevTools();
-                        var owner = TcpListenerProcess.FindOwnerProcessId(instance.DebugPort);
-                        if (!IsExpectedInstanceProcess(instance) || (owner != instance.ProcessID && !TryAdoptDebugPortProcess(instance)))
-                            throw new YTrayException(YTrayError.LaunchFailed, "浏览器调试端口与启动实例不匹配");
-                        await browser.ConnectAsync(instance.DebugPort, timeout.Token);
-                        if (!IsCurrentLaunch(launch, token)) return;
-                        var result = await browser.SendAsync("Target.createTarget", new JObject { ["url"] = navigationTarget }, timeout.Token);
-                        if (string.IsNullOrEmpty((string?)result["targetId"]))
-                            throw new YTrayException(YTrayError.LaunchFailed, "浏览器未创建插件启动页");
+                        await CreateBrowserStartupTabAsync(launch, token, navigationTarget!, background: false);
                     }
                     else await ScreenshotService.NavigateAsync(instance.DebugPort, navigationTarget!);
                 }
@@ -1330,6 +1353,29 @@ namespace YTray.Core
             LaunchPhase = BrowserLaunchPhase.Idle;
             LaunchToken = null;
             OnPropertyChanged(string.Empty);
+        }
+
+        private async Task CreateBrowserStartupTabAsync(BrowserLauncher.LaunchResult launch, Guid token, string url, bool background)
+        {
+            var instance = launch.Instance;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(launch.InitializationCancellation);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            using var browser = new BrowserDevTools();
+            var owner = TcpListenerProcess.FindOwnerProcessId(instance.DebugPort);
+            if (!IsExpectedInstanceProcess(instance) || (owner != instance.ProcessID && !TryAdoptDebugPortProcess(instance)))
+                throw new YTrayException(YTrayError.LaunchFailed, "浏览器调试端口与启动实例不匹配");
+            await browser.ConnectAsync(instance.DebugPort, timeout.Token);
+            if (!IsCurrentLaunch(launch, token)) return;
+            var options = new JObject { ["url"] = url };
+            if (background)
+            {
+                options["newWindow"] = true;
+                options["background"] = true;
+                options["focus"] = false;
+            }
+            var result = await browser.SendAsync("Target.createTarget", options, timeout.Token);
+            if (string.IsNullOrEmpty((string?)result["targetId"]))
+                throw new YTrayException(YTrayError.LaunchFailed, "浏览器未创建插件启动页");
         }
 
         private async Task RecoverExtensionLaunchAsync(BrowserLauncher.LaunchResult launch, Guid token,

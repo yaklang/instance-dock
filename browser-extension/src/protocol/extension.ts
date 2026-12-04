@@ -537,6 +537,8 @@ const payloadSchemas = {
   'browser-use.share.status': v.strictObject({ tabId }),
   'browser-use.share.start': v.strictObject({ tabId, url: httpUrl }),
   'browser-use.share.stop': v.strictObject({ tabId }),
+  'browser-use.observer.set': v.strictObject({ tabId, enabled: v.boolean() }),
+  'browser-use.selection.start': v.strictObject({ tabId }),
 } satisfies Record<ExtensionAction, v.GenericSchema>;
 
 function issueMessage(issues: readonly v.BaseIssue<unknown>[]): string {

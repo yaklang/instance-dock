@@ -48,6 +48,7 @@ namespace YTray.Core
         private readonly object _sync = new object();
         private readonly string _executablePath;
         private readonly string _iconResource;
+        private readonly bool _activateInitialWindow;
         private readonly HashSet<IntPtr> _previousHandles;
         private readonly Dictionary<IntPtr, IntPtr> _stagedOriginalStyles = new Dictionary<IntPtr, IntPtr>();
         private readonly Dictionary<IntPtr, DateTime> _stagedShowTimes = new Dictionary<IntPtr, DateTime>();
@@ -72,7 +73,7 @@ namespace YTray.Core
         public string IconPath { get; }
         public bool StagingActive => _stagingActive;
 
-        public BrowserWindowTaskbarController(string executablePath, string appUserModelId, string iconPath)
+        public BrowserWindowTaskbarController(string executablePath, string appUserModelId, string iconPath, bool activateInitialWindow = true)
         {
             if (!File.Exists(executablePath)) throw new FileNotFoundException("Browser executable was not found.", executablePath);
             if (!File.Exists(iconPath)) throw new FileNotFoundException("Taskbar icon was not found.", iconPath);
@@ -84,6 +85,7 @@ namespace YTray.Core
             AppUserModelId = appUserModelId;
             IconPath = Path.GetFullPath(iconPath);
             _iconResource = IconPath + ",0";
+            _activateInitialWindow = activateInitialWindow;
             _previousHandles = SnapshotChromeWindowHandles();
 
             try { StartWindowEventThread(); }
@@ -234,8 +236,11 @@ namespace YTray.Core
                         if (!completed && propertiesReady && (!StagingActive || IsReadyToReveal(hwnd)))
                         {
                             RestoreStagedWindow(hwnd);
-                            ShowWindowAsync(hwnd, Win32.SW_RESTORE);
-                            Win32.SetForegroundWindow(hwnd);
+                            if (!_initialWindowReady.Task.IsCompleted && _activateInitialWindow)
+                            {
+                                ShowWindowAsync(hwnd, Win32.SW_RESTORE);
+                                Win32.SetForegroundWindow(hwnd);
+                            }
                             _initialWindowReady.TrySetResult(true);
                         }
                     }
@@ -341,10 +346,7 @@ namespace YTray.Core
                 _stagedOriginalStyles.Keys.CopyTo(handles, 0);
             }
             foreach (var hwnd in handles)
-            {
                 RestoreStagedWindow(hwnd);
-                if (IsWindow(hwnd)) ShowWindowAsync(hwnd, Win32.SW_RESTORE);
-            }
         }
 
         private HashSet<IntPtr> SnapshotChromeWindowHandles()

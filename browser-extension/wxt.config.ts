@@ -46,7 +46,7 @@ export default defineConfig({
       'webRequest',
       'webNavigation',
       ...(browser === 'firefox' ? ['contextualIdentities' as const] : []),
-      ...(browser === 'firefox' ? [] : ['debugger']),
+      ...(browser === 'firefox' ? [] : ['debugger', 'tabGroups']),
       ...(browser === 'firefox' ? ['webRequestBlocking'] : ['webRequestAuthProvider']),
       ...(browser !== 'firefox' && ['production', 'store', 'enterprise'].includes(mode) ? ['userScripts'] : []),
       ...(browser === 'chrome' && mode === 'enterprise' ? ['nativeMessaging'] : []),

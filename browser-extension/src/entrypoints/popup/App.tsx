@@ -5,6 +5,7 @@ import {
 import { browser } from 'wxt/browser';
 import { YakMark } from '@/components/brand/Brand';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip';
 import { connectedEngineName, connectedTransportLabel } from '@/features/engine-bridge/presentation';
 import { HANDOFF_REASON_LABELS, waitingHandoff } from '@/features/handoff/presentation';
@@ -44,7 +45,7 @@ function App() {
   const [view, setView] = useState<PopupView>('home');
   const [cookieCount, setCookieCount] = useState(0);
   const [uaResolution, setUaResolution] = useState<UserAgentResolution>();
-  const [browserUse, setBrowserUse] = useState<BrowserUseShareStatus & { tabId: number; url: string }>();
+  const [browserUse, setBrowserUse] = useState<BrowserUseShareStatus & { tabId: number; url?: string }>();
 
   const load = useCallback(async () => {
     const [nextState, nextTab, nextBridge] = await Promise.all([
@@ -95,10 +96,12 @@ function App() {
     let disposed = false;
     const refresh = async () => {
       const [active] = await browser.tabs.query({ active: true, currentWindow: true });
-      const target = active?.id && active.url && /^https?:\/\//i.test(active.url)
-        ? { tabId: active.id, url: active.url } : undefined;
-      const status = target ? await request('browser-use.share.status', { tabId: target.tabId }) : undefined;
-      if (!disposed) setBrowserUse(target && status?.supported ? { ...target, ...status } : undefined);
+      const tabId = active?.id;
+      const url = active?.url && /^https?:\/\//i.test(active.url) ? active.url : undefined;
+      const status = tabId ? await request('browser-use.share.status', { tabId }) : undefined;
+      if (!disposed) {
+        setBrowserUse(tabId && status?.supported && (url || status.managed) ? { tabId, url, ...status } : undefined);
+      }
     };
     const update = () => void refresh().catch(() => { if (!disposed) setBrowserUse(undefined); });
     const changed = (message: { action?: string }) => { if (message.action === 'browser-use.share.changed') update(); };
@@ -156,7 +159,7 @@ function App() {
   });
 
   const toggleBrowserUse = () => run(async () => {
-    if (!browserUse) return;
+    if (!browserUse?.url) return;
     const { tabId, url, shared } = browserUse;
     if (!shared && !browser.runtime.getManifest().permissions?.includes('nativeMessaging')
       && !await browser.permissions.request({ permissions: ['nativeMessaging'] })) return;
@@ -164,6 +167,19 @@ function App() {
       ? await request('browser-use.share.stop', { tabId })
       : await request('browser-use.share.start', { tabId, url });
     setBrowserUse({ tabId, url, ...status });
+  });
+
+  const toggleObserver = (enabled: boolean) => run(async () => {
+    if (!browserUse) return;
+    const { tabId, url } = browserUse;
+    const status = await request('browser-use.observer.set', { tabId, enabled });
+    setBrowserUse({ tabId, url, ...status });
+  });
+
+  const selectElement = () => run(async () => {
+    if (!browserUse?.canSelect) return;
+    await request('browser-use.selection.start', { tabId: browserUse.tabId });
+    window.close();
   });
 
   if (!state) {
@@ -228,15 +244,31 @@ function App() {
 
           <section className="popup-workspace">
             {view === 'home' && browserUse && <section className="popup-browser-use">
-              <div>
-                <strong>YTray 浏览器控制</strong>
-                <span>{browserUse.shared ? (browserUse.managed ? '已接入 · 同源跳转可继续' : '已共享 · 跳转时结束')
-                  : browserUse.paused && browserUse.managed ? '已暂停当前标签页的控制'
-                    : browserUse.managed ? '等待 YTray 浏览器控制接入' : '允许 YTray MCP 读取和操作当前网页'}</span>
+              {browserUse.url && <div className="popup-browser-use__row">
+                <div>
+                  <strong>YTray 浏览器控制</strong>
+                  <span>{browserUse.shared ? (browserUse.managed ? '已接入 · 同源跳转可继续' : '已共享 · 跳转时结束')
+                    : browserUse.paused && browserUse.managed ? '已暂停当前标签页的控制'
+                      : browserUse.managed ? '等待 YTray 浏览器控制接入' : '允许 YTray MCP 读取和操作当前网页'}</span>
+                </div>
+                <Button size="sm" variant={browserUse.shared ? 'secondary' : 'primary'} disabled={busy} onClick={() => void toggleBrowserUse()}>
+                  {browserUse.shared ? '停止共享' : browserUse.paused && browserUse.managed ? '恢复控制' : browserUse.managed ? '接入此页' : '共享此页'}
+                </Button>
+              </div>}
+              <div className="popup-browser-use__row">
+                <div>
+                  <strong>观察模式</strong>
+                  <span>目标页可见时用红框标出操作</span>
+                </div>
+                <Switch aria-label="观察模式" checked={browserUse.observing} disabled={busy} onCheckedChange={(enabled) => void toggleObserver(enabled)} />
               </div>
-              <Button size="sm" variant={browserUse.shared ? 'secondary' : 'primary'} disabled={busy} onClick={() => void toggleBrowserUse()}>
-                {browserUse.shared ? '停止共享' : browserUse.paused && browserUse.managed ? '恢复控制' : browserUse.managed ? '接入此页' : '共享此页'}
-              </Button>
+              {browserUse.canSelect && <div className="popup-browser-use__row">
+                <div>
+                  <strong>网页元素</strong>
+                  <span>选一个控件，添加到 Memfit 对话</span>
+                </div>
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void selectElement()}>框选元素</Button>
+              </div>}
             </section>}
             {handoff && <section className="popup-handoff" aria-live="assertive">
               <AlertTriangle size={18} />

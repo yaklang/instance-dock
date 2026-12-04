@@ -64,12 +64,12 @@ namespace YTray.Core
             internal bool EnvironmentConnected => Instance.SettingsSnapshot?.Environment?.RequiresPageEmulation != true
                 || _environmentSession?.IsConnected == true;
 
-            internal async Task InitializeEnvironmentAsync()
+            internal async Task InitializeEnvironmentAsync(Func<Task>? openInitialPage = null)
             {
                 var environment = Instance.SettingsSnapshot?.Environment;
                 if (environment?.RequiresPageEmulation != true) return;
                 _environmentSession = new BrowserEnvironmentSession(environment, _initialization.Token);
-                await _environmentSession.StartAsync(Instance.DebugPort);
+                await _environmentSession.StartAsync(Instance.DebugPort, openInitialPage);
             }
 
             internal CancellationToken InitializationCancellation => _initialization.Token;
@@ -351,7 +351,7 @@ namespace YTray.Core
             List<BrowserPlugin> plugins, string applicationDirectory, int ordinal, string dockBadge,
             BrowserInstance? restoring = null, Func<int, Task>? onWindowReady = null,
             IEnumerable<BrowserPlugin>? configuredPlugins = null, string? profileRoot = null,
-            Func<Guid, string?>? browserUseEnrollment = null)
+            Func<Guid, string?>? browserUseEnrollment = null, bool startInBackground = false)
         {
             if (runtime == null) throw new ArgumentNullException(nameof(runtime));
             if (settings == null) throw new ArgumentNullException(nameof(settings));
@@ -389,6 +389,7 @@ namespace YTray.Core
                     internalPaths, restoring != null && !usesProxyAuth && launchSettings.Environment == null, id, normalizedBadge,
                     isNewProfile: restoring == null, deferExtensionStartup: extensionPaths.Count > 0 || launchSettings.Environment != null,
                     runtimeVersion: runtime.Version);
+                if (startInBackground) arguments.Add("--no-startup-window");
                 // In branded Chrome 137+, this obsolete allowlist can discard a successful
                 // Extensions.loadUnpacked result. Keep it only for the supported legacy path.
                 if (!BrowserExtensionService.LegacyLoadingExpected(runtime))
@@ -453,7 +454,7 @@ namespace YTray.Core
                 try
                 {
                     taskbarController = new BrowserWindowTaskbarController(
-                        runtime.ExecutablePath, expectedAumid, taskbarIconPath);
+                        runtime.ExecutablePath, expectedAumid, taskbarIconPath, activateInitialWindow: !startInBackground);
                 }
                 catch
                 {

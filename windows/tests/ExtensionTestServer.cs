@@ -19,6 +19,8 @@ namespace YTray.Tests
         private readonly TcpListener _listener = new TcpListener(IPAddress.Loopback, 0);
         private readonly ConcurrentBag<TcpClient> _clients = new ConcurrentBag<TcpClient>();
         private readonly Task _loop;
+        private readonly string _html;
+        private readonly Func<string, string?>? _fixtureResponse;
         private volatile bool _stopped;
         internal volatile bool RequireAuthentication;
         private int _challenges;
@@ -28,8 +30,10 @@ namespace YTray.Tests
         internal int Port { get; }
         internal string DirectURL => $"http://127.0.0.1:{Port}/verify";
         internal string ProxiedURL => "http://ytray-proxy.test/verify";
-        internal ExtensionTestServer()
+        internal ExtensionTestServer(string? html = null, Func<string, string?>? fixtureResponse = null)
         {
+            _html = html ?? "<!doctype html><title>" + Title + "</title><h1>YTray plugin verification</h1>";
+            _fixtureResponse = fixtureResponse;
             _listener.Start(); Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
             _loop = Task.Run(async () =>
             {
@@ -73,8 +77,8 @@ namespace YTray.Tests
                     else
                     {
                         if (RequireAuthentication) Interlocked.Increment(ref _authenticated);
-                        var body = "<!doctype html><title>" + Title + "</title><h1>YTray plugin verification</h1>";
-                        response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " + Encoding.UTF8.GetByteCount(body) + "\r\nConnection: close\r\n\r\n" + body;
+                        response = _fixtureResponse?.Invoke(first)
+                            ?? HtmlResponse("200 OK", _html);
                     }
                     var bytes = Encoding.UTF8.GetBytes(response);
                     await stream.WriteAsync(bytes, 0, bytes.Length);
@@ -83,6 +87,10 @@ namespace YTray.Tests
             catch (IOException) { }
             catch (ObjectDisposedException) { }
         }
+        internal static string HtmlResponse(string status, string body) =>
+            "HTTP/1.1 " + status + "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: "
+            + Encoding.UTF8.GetByteCount(body) + "\r\nConnection: close\r\n\r\n" + body;
+
         public void Dispose()
         {
             _stopped = true; _listener.Stop();
