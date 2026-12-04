@@ -27,7 +27,7 @@ Windows 与 macOS 均支持应用内更新。在“设置 → YTray 更新”点
 
 YTray 面向安全测试、开发联调和多账号运营：管理员、普通用户、访客或不同租户可以同时保持登录，不需要反复退出，也不会把 Cookie、缓存和插件状态混在一起。
 
-macOS 版本使用 Swift、AppKit 与 SwiftUI；Windows 版本使用 C# 与 WPF。两端都直接使用平台原生窗口、托盘和开机启动机制。
+macOS 版本使用 Swift、AppKit 与 SwiftUI；Windows 版本使用 C# 与 WPF；Linux 版本使用 Rust 与 GPUI。三端都直接使用平台原生窗口、托盘和开机启动机制。
 
 ## 设计重点
 
@@ -90,6 +90,7 @@ macOS 小组件提供“电脑控制”开关和“MCP 复制”入口。AI 可�
 | macOS 14+ | Intel / amd64 | `YTray-<version>-darwin-amd64.dmg` |
 | Windows 10/11 | x64 / amd64 | `YTray-<version>-windows-amd64-setup.exe` |
 | Windows 10/11 | x86 / 386 | `YTray-<version>-windows-386-setup.exe` |
+| Linux（GPUI） | x86_64 | `ytray_<version>_amd64.deb` / `ytray-<version>-1.x86_64.rpm` / `YTray-<version>-x86_64.AppImage` |
 
 Windows on ARM 当前可以通过系统兼容层运行 x64 版；项目暂未发布原生 Windows ARM64 安装包。
 
@@ -140,6 +141,16 @@ macOS：
 ```
 
 Windows 使用当前用户的 Local Application Data 下的 YTray 目录，保持相同的数据分区语义。
+
+Linux 遵循 XDG：
+
+```text
+~/.local/share/ytray/        # 与 macOS 相同的 Profiles/Plugins/Screenshots/Thumbnails/Logs/state.json
+~/.config/ytray/             # 应用配置
+~/.config/autostart/io.yaklang.ytray.desktop   # 开机启动
+```
+
+设置 `YTRAY_DATA_DIR` 可覆盖数据目录；`YTRAY_DEV=1` 使用 `ytray-dev` 子目录，避免开发构建污染真实状态。
 
 ### 插件与浏览器限制
 
@@ -193,6 +204,82 @@ open dist/darwin-arm64-dev/YTrayDev.app
 
 开发包固定使用已有代码签名身份，避免重建后系统权限归属变化。证书选择、旧授权迁移和一键重开应用见 [macOS 稳定开发签名说明](darwin/README.md#稳定开发签名)。
 
+### Linux
+
+要求 Rust 1.85+，以及 X11/Wayland、字体与输入法的开发包。Ubuntu 24.04：
+
+```bash
+sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev \
+  libx11-dev libxtst-dev libxrandr-dev libwayland-dev \
+  libfontconfig1-dev libfreetype-dev pkg-config
+cargo build --release --manifest-path linux/Cargo.toml
+./linux/target/release/ytray
+```
+
+GUI 默认使用 GPUI。Linux 界面按 Windows WPF 对齐：实例列表/创建/启停、历史恢复、窗口最小化/最大化/关闭、环境模板（语言、时区、视口、权限）、网络与代理、插件、MCP、电脑控制和设置。环境模板保存在 `state.json`，编辑页支持 Ctrl+S 保存、Ctrl+Enter 应用为默认。
+
+无显示环境运行单元测试：
+
+```bash
+cargo test --manifest-path linux/Cargo.toml --no-default-features
+```
+
+真实浏览器集成测试（X11 或 Xvfb）：
+
+```bash
+YTRAY_TEST_BROWSER=/path/to/chrome \
+  cargo test --manifest-path linux/Cargo.toml --test browser_integration \
+  -- --ignored --nocapture --test-threads=1
+```
+
+打包脚本在 `linux/packaging/`，产物默认写入 `linux/dist/`：
+
+```bash
+bash linux/packaging/build-deb.sh
+bash linux/packaging/build-rpm.sh
+APPIMAGETOOL=/path/to/appimagetool bash linux/packaging/build-appimage.sh
+```
+
+deb / rpm / AppImage 都会内置当前源码构建的 Yakit Browser Agent，安装到 `usr/share/ytray/BundledExtension`。打包需要 Node.js 22 和 `browser-extension/package.json` 指定的 pnpm；`YTRAY_SKIP_EXTENSION_BUNDLE=1` 可显式构建不含插件的包。AppImage 只打包 YTray 自身；目标系统需要 X11/Wayland 客户端库、字体与桌面 portal。
+
+Linux 首次启动会把内置插件安装到 `Plugins/yakit-browser-agent/<version>`，并按 ZIP 的 SHA-256 在包升级后刷新。插件页支持导入已解压目录或 ZIP、启用/停用和移除。启动实例时写入 profile 的 `extensions.pinned_extensions`，并在 profile 的 `NativeMessagingHosts/` 注册 `com.yaklang.ytray_engine`，供插件连接本机 Yak 引擎。
+
+Chromium 与 Chrome for Testing 支持 `--load-extension`。Google Chrome 137+ 移除了该开关，且 CDP `Extensions` 域要求 `--remote-debugging-pipe`，与 YTray 暴露的 TCP 调试端口互斥。因此 Google Chrome 137+ 无法加载未打包插件；YTray 会保留浏览器可用并回退到启动页。需要内置插件时使用 Chromium 或 Chrome for Testing。
+
+Linux 的托盘使用 StatusNotifierItem。GNOME 默认不显示 SNI，需要安装 AppIndicator 扩展；没有托盘时主窗口仍然可用。
+
+#### X11 与 Wayland 电脑操作
+
+电脑操作默认关闭，可在“电脑控制”页开启。MCP 在关闭时不会暴露 `desktop_*` 工具；CLI 诊断命令视为显式开启。
+
+- X11：输入走 XTest，截图走 XGetImage，无需额外权限。
+- Wayland：输入走 `/dev/uinput`（或 ydotool），截图走 `org.freedesktop.portal.Screenshot`，窗口枚举走 AT-SPI。
+- 使用 uinput 需要当前用户可写 `/dev/uinput`。常见做法：
+
+```bash
+sudo usermod -aG input "$USER"
+# 重新登录后生效；验证：
+test -w /dev/uinput && echo writable
+```
+
+- 也可以改用 ydotool：安装并启动 `ydotoold`，确保 `YDOTOOL_SOCKET` 指向当前用户的 socket。
+- Wayland 截图第一次会弹出 portal 授权；之后授权按桌面环境策略复用。
+- Wayland 点击用 uinput 绝对指针设备，按逻辑桌面尺寸归一化；绝对坐标定位已实测。按钮与滚轮走独立的相对指针设备，避免 GNOME 丢弃绝对设备的按钮事件。
+- Wayland 文本按 US 键位发送。非 US 布局（例如 Colemak）或活动输入法会改变输出；测试前请切到 US 布局并关闭输入法拦截。
+- GNOME 不允许应用抢焦点，`desktop_activate_window` 对原生 Wayland 窗口返回 `unsupported`。
+
+诊断命令（不需要启动 GUI）：
+
+```bash
+ytray --desktop-status
+ytray --desktop-list-windows
+ytray --desktop-capture /tmp/screen.png
+ytray --desktop-click 400 300
+ytray --desktop-type "hello"
+```
+
+设置 `YTRAY_INPUT_BACKEND=uinput|ydotool|x11` 与 `YTRAY_SCREEN_BACKEND=portal|xgetimage` 可覆盖运行时探测。
+
 ### Windows
 
 构建要求 Windows、.NET 10 SDK（版本由 `windows/global.json` 选择）和 PowerShell 7；生成安装包还需要 Inno Setup 6。发布包使用 Windows 10 1809 及更新系统自带的 .NET Framework 4.7.2 或更高兼容版本，用户无需另装运行库。系统基线、电脑控制架构及完整验证步骤见 [Windows README](windows/README.md)：
@@ -237,6 +324,7 @@ React Bits Pro 授权只保存在本机的 `site/.env.local`；其授权信息�
 
 - `macOS` 在 macOS 15 和 Tahoe 26 上执行 Swift Release 构建、测试、真实 UI 渲染、更新器验证、本仓库插件打包、通用 DMG 挂载及真实启动检查。
 - `Windows`：WPF 构建、测试、独立 EXE 冒烟、真实设计截图和 Inno Setup 安装包。
+- `Linux`：GPUI 构建、fmt、clippy、单元测试、Xvfb 下的真实 Chrome 集成测试，以及 deb / rpm / AppImage 打包与元数据校验。
 - `Pages`：安装锁定依赖、装配版本化真实截图、静态导出 Next.js 官网，发布后用 `deploy-meta.json` 验证线上 commit。
 - `Browser extension` 在插件改动时运行测试、类型检查及四种构建变体的审计。
 - `Release` 为 macOS arm64/amd64 与 Windows amd64/386 构建安装包，核对四个包内置的插件与当前提交生成的企业版 ZIP 一致。桌面发布使用 `v*` 标签。
@@ -255,6 +343,7 @@ https://aliyun-oss.yaklang.com/ytray/<version>/<filename>
 ```text
 darwin/                 Swift / AppKit / SwiftUI 应用与测试
 windows/                C# / WPF 应用、测试与 Inno Setup
+linux/                  Rust / GPUI 应用、测试与打包脚本
 script/                 macOS 打包、插件准备和发布索引
 site/                   Next.js / React / shadcn 官方网站（静态导出）
 assets/app-icon/        跨平台应用图标的 1024px 核心美术源文件

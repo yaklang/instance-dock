@@ -1,0 +1,138 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "linux/**"
+      - "browser-extension/**"
+      - "script/prepare-yakit-browser-agent.mjs"
+      - "script/prepare-yakit-browser-agent.sh"
+      - "VERSION"
+      - "resources/updates/**"
+      - ".github/workflows/linux.yml"
+  pull_request:
+    paths:
+      - "linux/**"
+      - "browser-extension/**"
+      - "script/prepare-yakit-browser-agent.mjs"
+      - "script/prepare-yakit-browser-agent.sh"
+      - "VERSION"
+      - "resources/updates/**"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-package:
+    name: Build, test and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-dev libxtst-dev libxrandr-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev libvulkan-dev \
+            libdbus-1-dev pkg-config \
+            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 \
+            libcups2t64 libdrm2 libgbm1 libasound2t64 libxcomposite1 \
+            libxdamage1 libxfixes3 libxrandr2 libpango-1.0-0 libcairo2 \
+            libxshmfence1 xvfb openbox dbus-x11 jq curl unzip rpm appstream desktop-file-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux
+
+      - name: Format check
+        run: cargo fmt --manifest-path linux/Cargo.toml --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path linux/Cargo.toml --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --manifest-path linux/Cargo.toml --no-default-features
+
+      - name: In-app update integration
+        run: cargo test --manifest-path linux/Cargo.toml --test update_integration -- --nocapture
+
+      - name: Download Chrome for Testing
+        run: |
+          set -euo pipefail
+          META=https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json
+          curl -fsSL "$META" -o /tmp/cft.json
+          URL="$(jq -r '.channels.Stable.downloads.chrome[] | select(.platform=="linux64") | .url' /tmp/cft.json)"
+          VERSION="$(jq -r '.channels.Stable.version' /tmp/cft.json)"
+          echo "Chrome for Testing $VERSION"
+          curl -fsSL "$URL" -o /tmp/chrome.zip
+          unzip -q /tmp/chrome.zip -d /opt
+          echo "YTRAY_TEST_BROWSER=/opt/chrome-linux64/chrome" >> "$GITHUB_ENV"
+
+      - name: Browser integration tests (X11)
+        run: |
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" \
+            cargo test --manifest-path linux/Cargo.toml \
+            --test browser_integration -- --ignored --nocapture --test-threads=1
+
+      - name: Upload browser logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytray-linux-browser-logs
+          path: /tmp/ytray-it-*
+          if-no-files-found: ignore
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: browser-extension/pnpm-lock.yaml
+
+      - name: Install extension build dependencies
+        run: pnpm --dir browser-extension install --frozen-lockfile
+
+      - name: Build packages
+        env:
+          YTRAY_DIST_DIR: ${{ github.workspace }}/linux/dist
+        run: |
+          set -euo pipefail
+          bash linux/packaging/build-deb.sh
+          bash linux/packaging/build-rpm.sh
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          APPIMAGETOOL=/tmp/appimagetool NO_STRIP=1 bash linux/packaging/build-appimage.sh
+          ls -lh linux/dist
+
+      - name: Validate desktop metadata
+        run: |
+          desktop-file-validate linux/packaging/io.yaklang.ytray.desktop
+          appstreamcli validate linux/packaging/io.yaklang.ytray.metainfo.xml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ytray-linux-${{ github.sha }}
+          path: |
+            linux/dist/*.deb
+            linux/dist/*.rpm
+            linux/dist/*.AppImage
+          if-no-files-found: error

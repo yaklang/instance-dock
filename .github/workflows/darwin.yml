@@ -3,7 +3,29 @@ name: macOS
 on:
   push:
     branches: [main]
+    paths: &macos_paths
+      - 'darwin/**'
+      - '.github/workflows/darwin.yml'
+      # macOS packaging, UI fixtures and release metadata tests.
+      - 'script/*macos*'
+      - 'script/macos-ui-tests/**'
+      - 'script/fixtures/*.swift'
+      - 'script/startup.sh'
+      - 'script/version.py'
+      - 'script/prepare-release-*'
+      - 'script/test-release-index.sh'
+      - 'script/sign-appcasts.py'
+      - 'script/tests/**'
+      # Shared inputs to the desktop build and its bundled extension.
+      - 'VERSION'
+      - 'assets/app-icon/**'
+      - 'resources/updates/**'
+      - 'script/*-app-icons.*'
+      - 'browser-extension/**'
+      - 'script/prepare-yakit-browser-agent.*'
+      - '.github/actions/setup-browser-extension/**'
   pull_request:
+    paths: *macos_paths
   workflow_dispatch:
     inputs:
       release:

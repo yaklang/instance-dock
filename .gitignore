@@ -7,8 +7,8 @@ dist/
 *.xcuserstate
 
 # C# / .NET build artifacts
-**/bin/
-**/obj/
+windows/src/**/bin/
+windows/src/**/obj/
 /windows/artifacts/
 /windows/src/FodyWeavers.xsd
 /windows/src/Assets/BundledExtension/
