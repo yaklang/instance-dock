@@ -139,6 +139,13 @@ fn absolute_axis(value: f64, extent: f64) -> i32 {
     (value / extent * 65_535.0).round().clamp(0.0, 65_535.0) as i32
 }
 
+fn focus_nudge(pointer: &mut UinputDevice) {
+    pointer.move_relative(1, 0);
+    std::thread::sleep(Duration::from_millis(8));
+    pointer.move_relative(-1, 0);
+    std::thread::sleep(Duration::from_millis(8));
+}
+
 impl InputBackend for WaylandInput {
     fn name(&self) -> &'static str {
         if self.use_ydotool {
@@ -225,6 +232,7 @@ impl InputBackend for WaylandInput {
         let hold = Duration::from_millis(40);
         for _ in 0..count.max(1) {
             self.with_buttons(|pointer| {
+                focus_nudge(pointer);
                 pointer.button(code, true);
                 // Mutter drops a release that arrives in the same frame as
                 // the press, leaving the button logically stuck down.
@@ -244,8 +252,15 @@ impl InputBackend for WaylandInput {
             ));
         }
         let amount = if dy == 0 { 1 } else { dy };
+        // The relative button device never moves, so GNOME does not route its
+        // wheel events to the surface under the absolute pointer. Send the
+        // wheel on the absolute device that performed the last move instead;
+        // it already owns the pointer focus.
         self.with_buttons(|pointer| {
-            // Negative wheel values scroll up in Linux input semantics.
+            // The relative device owns buttons and wheel. A net-zero nudge
+            // gives Mutter a motion event on that device so its pointer focus
+            // is current before the wheel is delivered.
+            focus_nudge(pointer);
             pointer.scroll(-amount);
             Ok(())
         })

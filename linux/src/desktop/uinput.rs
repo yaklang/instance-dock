@@ -229,7 +229,12 @@ impl UinputDevice {
             ioctl_ptr(&file, UI_ABS_SETUP, &setup, "ABS_SETUP")?;
         }
         ioctl_set(&file, UI_SET_EVBIT, keymap::EV_REL as u32, "EV_REL")?;
-        for rel in [keymap::REL_WHEEL, keymap::REL_HWHEEL] {
+        for rel in [
+            keymap::REL_X,
+            keymap::REL_Y,
+            keymap::REL_WHEEL,
+            keymap::REL_HWHEEL,
+        ] {
             ioctl_set(&file, UI_SET_RELBIT, rel as u32, "RELBIT")?;
         }
         finish_device(file, "ytray-pointer-abs")

@@ -85,7 +85,7 @@ fn capture_blocking() -> Result<Vec<u8>> {
             .map_err(|error| YTrayError::Desktop(format!("portal 响应无效：{error}")))?;
         if code != 0 {
             return Err(YTrayError::Desktop(format!(
-                "portal 截图被拒绝（响应码 {code}）"
+                "portal 截图被拒绝（响应码 {code}：屏幕锁定或用户取消授权）"
             )));
         }
         let uri = results

@@ -407,3 +407,30 @@ X-GNOME-Autostart-enabled=true
 - Wayland 焦点受合成器策略限制；绝对坐标已用 uinput 绝对设备解决。
 - Wayland 文本注入按 US 键位发送，非 US 布局与输入法会改变字符。需要布局感知映射或剪贴板粘贴后才能通用。
 - 托管浏览器下载、托盘角标图标、多显示器坐标换算为后续增量。
+
+## 15. 桌面操作反馈与 X11 截图回退（2026-12-04）
+
+### 15.1 反馈模型
+
+Windows 用全局覆盖层显示陶土红边框、步骤条和虚拟光标。Linux 的 GNOME Wayland 不允许未授权应用放置全局覆盖层，因此改为两个可移植部分：
+
+- 主窗口反馈卡：工具名、说明、步骤 chip、阶段徽标。
+- 截图标注：目标矩形边框、光标环，颜色同 Windows。
+
+颜色常量与 Windows 对齐：`#C96B50` 运行/主色、`#F7BA8E` 运行步骤、`#98DCB8` 完成、`#FF9E90` 失败。完成驻留 8 秒，失败驻留 20 秒。
+
+反馈 ID 单调递增。慢操作返回时若 ID 已过期，忽略其完成/失败回调，避免覆盖新横幅。
+
+### 15.2 X11 截图回退
+
+GNOME 51 的 Xwayland 对 `XGetImage(root)` 返回 `BadMatch`，即使请求 1024×1024 小块。`X11Backend` 先尝试分块读取，失败后 `Desktop` 自动改用 `org.freedesktop.portal.Screenshot`。
+
+回退后记录 `x11_portal_fallback=true`，后续截图直接走 portal，避免每次先触发一次 X11 错误。`desktop_status.notes` 写入回退原因。
+
+X11 返回物理像素，Mutter 返回逻辑尺寸。回退路径和原生路径都把 `logical_width/height` 设为物理尺寸除以缩放，保证 `desktop_get_state.image_scale` 与点击坐标一致。
+
+### 15.3 已确认限制
+
+- Wayland 下 `desktop_activate_window` 只能报错，外部应用不能抢焦点。这是合成器安全模型，不是实现缺陷。
+- 第一次 `desktop_click` 前必须先调用 `desktop_get_state`。`image_scale` 由该调用写入；否则坐标按逻辑像素解释，可能点错位置。
+- portal 截图在锁屏时返回响应码 2；测试前需解锁会话并阻止空闲锁屏。

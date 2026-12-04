@@ -366,7 +366,15 @@ pub fn load_unpacked(port: u16, path: &std::path::Path) -> Result<String> {
 pub fn extension_present(port: u16, extension_id: &str) -> bool {
     let prefix = format!("chrome-extension://{extension_id}/");
     targets(port)
-        .map(|targets| targets.iter().any(|target| target.url.starts_with(&prefix)))
+        .map(|targets| {
+            targets.iter().any(|target| {
+                target.url.starts_with(&prefix)
+                    && matches!(
+                        target.target_type.as_str(),
+                        "service_worker" | "background_page" | "worker" | "shared_worker"
+                    )
+            })
+        })
         .unwrap_or(false)
 }
 

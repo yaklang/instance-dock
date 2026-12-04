@@ -1,5 +1,6 @@
 pub mod atspi;
 pub mod displayconfig;
+pub mod feedback;
 pub mod keymap;
 pub mod layout;
 pub mod overlay;
@@ -8,7 +9,10 @@ pub mod uinput;
 pub mod wayland;
 pub mod x11;
 
+use std::io::Write;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::error::{Result, YTrayError};
 use crate::models::ComputerUseSettings;
@@ -114,6 +118,7 @@ pub struct Desktop {
     logical_height: u32,
     pointer: Option<(f64, f64)>,
     target: Option<overlay::Rect>,
+    x11_portal_fallback: bool,
 }
 
 /// Resolve the display session. SSH sessions report `tty`, so fall back to
@@ -286,6 +291,7 @@ impl Desktop {
             logical_height,
             pointer: None,
             target: None,
+            x11_portal_fallback: false,
         }
     }
 
@@ -327,16 +333,83 @@ impl Desktop {
     }
 
     pub fn capture(&mut self) -> Result<Capture> {
-        let screen = self
-            .screen
-            .as_mut()
-            .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的截图后端".into()))?;
-        let mut capture = screen.capture()?;
+        let primary = if self.x11_portal_fallback {
+            Err(YTrayError::Desktop("X11 XGetImage 已禁用".into()))
+        } else {
+            let screen = self
+                .screen
+                .as_mut()
+                .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的截图后端".into()))?;
+            screen.capture()
+        };
+        let mut capture = match primary {
+            Ok(capture) => capture,
+            Err(primary_error) if self.session == SessionKind::X11 => {
+                // Xwayland returns BadMatch for XGetImage(root) on some
+                // compositor versions (GNOME 51 here), even for small tiles.
+                // The portal screenshot works in the same session, so use it
+                // instead of degrading desktop_get_state to a black image.
+                let png = portal::PortalScreen::new()?
+                    .capture()
+                    .map_err(|portal_error| {
+                        YTrayError::Desktop(format!(
+                            "X11 截图失败：{primary_error}；portal 回退失败：{portal_error}"
+                        ))
+                    })?;
+                let (pixel_width, pixel_height) = crate::cdp::png_dimensions(&png)
+                    .ok_or_else(|| YTrayError::Desktop("portal 截图 PNG 无效".into()))?;
+                let (logical_width, logical_height, scale, scale_source) =
+                    if let Some(layout) = displayconfig::query() {
+                        let (scale, source) = displayconfig::screenshot_scale(layout, pixel_width);
+                        (
+                            layout.width.round() as u32,
+                            layout.height.round() as u32,
+                            scale,
+                            format!("x11-portal-{source}"),
+                        )
+                    } else {
+                        let scale = self.scale.max(0.1);
+                        (
+                            (f64::from(pixel_width) / scale).round() as u32,
+                            (f64::from(pixel_height) / scale).round() as u32,
+                            scale,
+                            "x11-portal-fallback".to_string(),
+                        )
+                    };
+                self.x11_portal_fallback = true;
+                let note = "X11 XGetImage 不可用，截图已回退 xdg-desktop-portal".to_string();
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
+                Capture {
+                    png,
+                    pixel_width,
+                    pixel_height,
+                    logical_width,
+                    logical_height,
+                    scale,
+                    scale_source,
+                }
+            }
+            Err(error) => return Err(error),
+        };
         self.scale = capture.scale.max(0.1);
         self.scale_source = capture.scale_source.clone();
         // `image_scale` belongs to the preview returned by desktop_get_state.
         // Do not reset it here: periodic captures would silently make the next
         // click use logical pixels instead of preview pixels.
+        // X11 reports device pixels while Mutter reports the logical desktop.
+        // Divide only when the backend did not already supply logical bounds
+        // (portal does); otherwise a 2x display makes click coordinates 2x off.
+        if capture.logical_width == capture.pixel_width
+            && capture.logical_height == capture.pixel_height
+            && self.scale > 1.0
+        {
+            capture.logical_width = (f64::from(capture.pixel_width) / self.scale).round() as u32;
+            capture.logical_height = (f64::from(capture.pixel_height) / self.scale).round() as u32;
+            capture.scale = self.scale;
+            capture.scale_source = "mutter-displayconfig".into();
+        }
         self.logical_width = capture.logical_width;
         self.logical_height = capture.logical_height;
 
@@ -492,10 +565,26 @@ impl Desktop {
     }
 
     pub fn type_text(&mut self, text: &str) -> Result<()> {
-        self.input
+        let input = self
+            .input
             .as_mut()
-            .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?
-            .type_text(text)
+            .ok_or_else(|| YTrayError::DesktopUnavailable("没有可用的输入后端".into()))?;
+        // Fcitx/Rime converts synthetic letters into composed text. ASCII can
+        // be typed through the keymap once the input method is suspended;
+        // non-ASCII needs the clipboard because no keymap can produce it.
+        if text.is_ascii() {
+            let _guard = ImeGuard::suspend();
+            return input.type_text(text);
+        }
+        let backup = ClipboardBackup::set(text)?;
+        let guard = ImeGuard::suspend();
+        let result = input.press_key("v", &["ctrl".to_string()]);
+        // Give the target a moment to consume the paste before restoring the
+        // user's previous clipboard. The guard restores the IME afterwards.
+        std::thread::sleep(Duration::from_millis(250));
+        drop(guard);
+        backup.restore();
+        result
     }
 
     pub fn press_key(&mut self, key: &str, modifiers: &[String]) -> Result<()> {
@@ -596,6 +685,167 @@ pub fn session_bus_has_owner(name: &str) -> bool {
 /// autostart handling.
 pub fn is_appimage_mount(path: &Path) -> bool {
     path.to_string_lossy().contains("/.mount_") || path.to_string_lossy().contains("/tmp/.mount_")
+}
+
+struct ImeGuard {
+    restore: bool,
+}
+
+impl ImeGuard {
+    fn suspend() -> Self {
+        let active = Command::new("fcitx5-remote")
+            .output()
+            .ok()
+            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "2");
+        if active {
+            let closed = Command::new("fcitx5-remote")
+                .arg("-c")
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false);
+            return Self { restore: closed };
+        }
+        Self { restore: false }
+    }
+}
+
+impl Drop for ImeGuard {
+    fn drop(&mut self) {
+        if self.restore {
+            let _ = Command::new("fcitx5-remote").arg("-o").status();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClipboardKind {
+    Wayland,
+    X11,
+}
+
+struct ClipboardBackup {
+    kind: ClipboardKind,
+    previous: Option<String>,
+    restore: bool,
+}
+
+impl ClipboardBackup {
+    fn set(text: &str) -> Result<Self> {
+        let kind = ClipboardKind::detect().ok_or_else(|| {
+            YTrayError::Desktop(
+                "非 ASCII 文本需要 wl-copy（Wayland）或 xclip（X11）才能输入".into(),
+            )
+        })?;
+        let previous = kind.read().ok();
+        kind.write(text)?;
+        Ok(Self {
+            kind,
+            previous,
+            restore: true,
+        })
+    }
+
+    fn restore(mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = self.kind.write(&previous);
+        } else {
+            let _ = self.kind.clear();
+        }
+        self.restore = false;
+    }
+}
+
+impl Drop for ClipboardBackup {
+    fn drop(&mut self) {
+        if self.restore {
+            if let Some(previous) = self.previous.take() {
+                let _ = self.kind.write(&previous);
+            } else {
+                let _ = self.kind.clear();
+            }
+        }
+    }
+}
+
+impl ClipboardKind {
+    fn detect() -> Option<Self> {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && which("wl-copy") && which("wl-paste") {
+            return Some(Self::Wayland);
+        }
+        if std::env::var_os("DISPLAY").is_some() && which("xclip") {
+            return Some(Self::X11);
+        }
+        None
+    }
+
+    fn read(self) -> Result<String> {
+        let output = match self {
+            Self::Wayland => Command::new("wl-paste").args(["--no-newline"]).output(),
+            Self::X11 => Command::new("xclip")
+                .args(["-selection", "clipboard", "-o"])
+                .output(),
+        }
+        .map_err(|error| YTrayError::Desktop(format!("读取剪贴板失败：{error}")))?;
+        if !output.status.success() {
+            return Err(YTrayError::Desktop("剪贴板为空或不可读".into()));
+        }
+        if output.stdout.len() > 1024 * 1024 {
+            return Err(YTrayError::Desktop("剪贴板内容超过 1 MiB，未覆盖".into()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    fn write(self, text: &str) -> Result<()> {
+        let mut command = match self {
+            Self::Wayland => Command::new("wl-copy"),
+            Self::X11 => {
+                let mut command = Command::new("xclip");
+                command.args(["-selection", "clipboard", "-i"]);
+                command
+            }
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| YTrayError::Desktop(format!("写入剪贴板失败：{error}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|error| YTrayError::Desktop(format!("写入剪贴板失败：{error}")))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|error| YTrayError::Desktop(format!("写入剪贴板失败：{error}")))?;
+        if !status.success() {
+            return Err(YTrayError::Desktop("剪贴板工具返回失败".into()));
+        }
+        Ok(())
+    }
+
+    fn clear(self) -> Result<()> {
+        match self {
+            Self::Wayland => {
+                let status = Command::new("wl-copy")
+                    .arg("--clear")
+                    .status()
+                    .map_err(|error| YTrayError::Desktop(format!("清空剪贴板失败：{error}")))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(YTrayError::Desktop("清空剪贴板失败".into()))
+                }
+            }
+            Self::X11 => self.write(""),
+        }
+    }
+}
+
+fn which(binary: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(binary).is_file())
+    })
 }
 
 #[cfg(test)]

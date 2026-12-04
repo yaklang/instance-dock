@@ -9,6 +9,7 @@ on:
       - "script/prepare-yakit-browser-agent.mjs"
       - "script/prepare-yakit-browser-agent.sh"
       - "VERSION"
+      - "resources/updates/**"
       - ".github/workflows/linux.yml"
   pull_request:
     paths:
@@ -17,6 +18,7 @@ on:
       - "script/prepare-yakit-browser-agent.mjs"
       - "script/prepare-yakit-browser-agent.sh"
       - "VERSION"
+      - "resources/updates/**"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
@@ -65,6 +67,9 @@ jobs:
 
       - name: Unit tests
         run: cargo test --manifest-path linux/Cargo.toml --no-default-features
+
+      - name: In-app update integration
+        run: cargo test --manifest-path linux/Cargo.toml --test update_integration -- --nocapture
 
       - name: Download Chrome for Testing
         run: |

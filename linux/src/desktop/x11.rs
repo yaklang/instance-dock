@@ -488,17 +488,47 @@ impl ScreenBackend for X11Backend {
 
     fn capture(&mut self) -> Result<Capture> {
         let (width, height) = self.screen_size()?;
-        let reply = self
-            .conn
-            .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, width, height, !0)
-            .map_err(|error| YTrayError::Desktop(format!("X11 截图请求失败：{error}")))?
-            .reply()
-            .map_err(|error| YTrayError::Desktop(format!("X11 截图读取失败：{error}")))?;
-        let data = reply.data;
-        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-        // XGetImage returns BGRX in native byte order for 24/32-bit visuals.
-        for pixel in data.chunks_exact(4) {
-            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        // XGetImage replies are size-limited. Xwayland on a 2x 4K desktop
+        // exposes a 6720x5120 root, which exceeds the reply limit and fails
+        // with BadMatch in one request. Capture fixed-size tiles instead.
+        const TILE: u16 = 1024;
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut y = 0u16;
+        while y < height {
+            let tile_height = TILE.min(height - y);
+            let mut x = 0u16;
+            while x < width {
+                let tile_width = TILE.min(width - x);
+                let reply = self
+                    .conn
+                    .get_image(
+                        ImageFormat::Z_PIXMAP,
+                        self.root,
+                        i16::try_from(x).unwrap_or(i16::MAX),
+                        i16::try_from(y).unwrap_or(i16::MAX),
+                        tile_width,
+                        tile_height,
+                        !0,
+                    )
+                    .map_err(|error| YTrayError::Desktop(format!("X11 截图请求失败：{error}")))?
+                    .reply()
+                    .map_err(|error| YTrayError::Desktop(format!("X11 截图读取失败：{error}")))?;
+                for row in 0..tile_height as usize {
+                    let source = &reply.data
+                        [row * tile_width as usize * 4..(row + 1) * tile_width as usize * 4];
+                    let target = ((y as usize + row) * width as usize + x as usize) * 4;
+                    for (index, pixel) in source.chunks_exact(4).enumerate() {
+                        let offset = target + index * 4;
+                        // XGetImage returns BGRX in native byte order.
+                        rgba[offset] = pixel[2];
+                        rgba[offset + 1] = pixel[1];
+                        rgba[offset + 2] = pixel[0];
+                        rgba[offset + 3] = 255;
+                    }
+                }
+                x += tile_width;
+            }
+            y += tile_height;
         }
         let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)
             .ok_or_else(|| YTrayError::Desktop("X11 截图数据尺寸不一致".into()))?;

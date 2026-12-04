@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::desktop::feedback::DesktopFeedback;
 use crate::error::Result;
 use crate::launcher;
 use crate::models::{
@@ -41,6 +42,8 @@ pub struct Engine {
     pub last_error: Option<String>,
     pub mcp: McpStatus,
     pub desktop: Option<crate::desktop::Desktop>,
+    pub desktop_feedback: Option<DesktopFeedback>,
+    feedback_sequence: u64,
     launching: HashSet<Uuid>,
     last_title_check: HashMap<Uuid, Instant>,
     last_thumbnail_attempt: HashMap<Uuid, Instant>,
@@ -63,6 +66,8 @@ impl Engine {
             last_error: None,
             mcp: McpStatus::default(),
             desktop: None,
+            desktop_feedback: None,
+            feedback_sequence: 0,
             launching: HashSet::new(),
             last_title_check: HashMap::new(),
             last_thumbnail_attempt: HashMap::new(),
@@ -95,6 +100,8 @@ impl Engine {
             last_error: None,
             mcp: McpStatus::default(),
             desktop: None,
+            desktop_feedback: None,
+            feedback_sequence: 0,
             launching: HashSet::new(),
             last_title_check: HashMap::new(),
             last_thumbnail_attempt: HashMap::new(),
@@ -194,6 +201,53 @@ impl Engine {
         self.desktop
             .as_mut()
             .ok_or_else(|| crate::YTrayError::DesktopUnavailable("桌面后端初始化失败".into()))
+    }
+
+    /// Start a visible desktop-operation banner. Returns an id so a slow
+    /// operation cannot overwrite a newer banner when it finishes late.
+    pub fn begin_desktop_feedback(
+        &mut self,
+        tool: &str,
+        title: impl Into<String>,
+        description: impl Into<String>,
+        context: impl Into<String>,
+        steps: &[&str],
+    ) -> u64 {
+        self.feedback_sequence = self.feedback_sequence.wrapping_add(1).max(1);
+        let id = self.feedback_sequence;
+        self.desktop_feedback = Some(DesktopFeedback::begin(
+            id,
+            tool,
+            title,
+            description,
+            context,
+            steps.iter().copied(),
+        ));
+        id
+    }
+
+    pub fn advance_desktop_feedback(&mut self, id: u64, step: usize) {
+        if let Some(feedback) = self.desktop_feedback.as_mut() {
+            if feedback.id == id {
+                feedback.advance(step);
+            }
+        }
+    }
+
+    pub fn finish_desktop_feedback(&mut self, id: u64) {
+        if let Some(feedback) = self.desktop_feedback.as_mut() {
+            if feedback.id == id {
+                feedback.finish();
+            }
+        }
+    }
+
+    pub fn fail_desktop_feedback(&mut self, id: u64, error: impl Into<String>) {
+        if let Some(feedback) = self.desktop_feedback.as_mut() {
+            if feedback.id == id {
+                feedback.fail(error);
+            }
+        }
     }
 
     /// Re-discover system browsers while keeping IDs of unchanged executables.
@@ -706,20 +760,25 @@ impl Engine {
         } else {
             self.refresh_instance_page_state(instance.id, true);
         }
-        if managed_extension_id.as_deref().is_some_and(|id| {
-            !crate::cdp::extension_present(instance.debug_port, id)
-                && self
-                    .state
-                    .instances
-                    .iter()
-                    .find(|record| record.id == instance.id)
-                    .and_then(|record| record.last_page_url.as_deref())
-                    .is_some_and(|url| url.starts_with("chrome-extension://"))
-        }) {
+        let extension_missing = managed_extension_id
+            .as_deref()
+            .is_some_and(|id| !crate::cdp::extension_present(instance.debug_port, id));
+        let stranded = self
+            .state
+            .instances
+            .iter()
+            .find(|record| record.id == instance.id)
+            .and_then(|record| record.last_page_url.as_deref())
+            .is_some_and(|url| {
+                url.starts_with("chrome-extension://") || url.starts_with("chrome-error://")
+            });
+        if extension_missing && stranded {
             crate::logging::warn(
                 "内置插件未加载，已回退到启动地址；Chrome 137+ 需要 Chromium 或 Chrome for Testing 才能加载未打包插件",
             );
             crate::cdp::navigate(instance.debug_port, &instance.start_url)?;
+            std::thread::sleep(Duration::from_millis(350));
+            self.refresh_instance_page_state(instance.id, true);
         }
         let _ = self.refresh_thumbnail(instance.id, true);
         self.save()

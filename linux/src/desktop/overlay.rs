@@ -109,7 +109,7 @@ fn circle(image: &mut RgbaImage, center: Point, radius: i32, color: Rgba<u8>, wi
     }
 }
 
-/// Draw a white arrow with a black outline and an orange focus ring. The tip is
+/// Draw a white arrow with a black outline and an terracotta focus ring. The tip is
 /// the exact logical click point, so the marker never hides the target pixel.
 pub fn draw_cursor(image: &mut RgbaImage, x: f64, y: f64, scale: f64) {
     let scale = scale.max(1.0);
@@ -138,17 +138,17 @@ pub fn draw_cursor(image: &mut RgbaImage, x: f64, y: f64, scale: f64) {
             (1.0 * s).round() as i32,
         );
     }
-    // Orange ring makes the pointer visible over both white and dark pages.
+    // Terracotta ring matches the Windows/macOS feedback palette.
     circle(
         image,
         (px, py),
         (9.0 * s).round() as i32,
-        Rgba([249, 115, 36, 210]),
+        Rgba([201, 107, 80, 210]),
         (1.0 * s).round() as i32,
     );
 }
 
-/// Draw an orange target border outside the window content.
+/// Draw a terracotta target border outside the window content.
 pub fn draw_target(image: &mut RgbaImage, rect: Rect, scale: f64) {
     let scale = scale.max(1.0);
     let x = (rect.x * scale).round() as i32;
@@ -158,7 +158,7 @@ pub fn draw_target(image: &mut RgbaImage, rect: Rect, scale: f64) {
     if width <= 0 || height <= 0 {
         return;
     }
-    let orange = Rgba([249, 115, 36, 255]);
+    let terracotta = Rgba([201, 107, 80, 255]);
     let dark = Rgba([8, 10, 12, 255]);
     let left = x - 2;
     let top = y - 2;
@@ -171,7 +171,7 @@ pub fn draw_target(image: &mut RgbaImage, rect: Rect, scale: f64) {
         ((left, bottom), (left, top)),
     ] {
         line(image, from, to, dark, (1.0 * scale).round() as i32);
-        line(image, from, to, orange, (2.0 * scale).round() as i32);
+        line(image, from, to, terracotta, (2.0 * scale).round() as i32);
     }
     // Corner tabs make the target obvious even when the screenshot is scaled.
     let tab = (10.0 * scale).round() as i32;
@@ -185,7 +185,7 @@ pub fn draw_target(image: &mut RgbaImage, rect: Rect, scale: f64) {
             image,
             (x, y),
             (x + tab, y),
-            orange,
+            terracotta,
             (2.0 * scale).round() as i32,
         );
     }
@@ -204,10 +204,10 @@ mod tests {
     fn cursor_marks_the_exact_tip() {
         let mut image = RgbaImage::from_pixel(100, 100, Rgba([255, 255, 255, 255]));
         draw_cursor(&mut image, 20.0, 30.0, 2.0);
-        // The arrow tip is the exact click point; the orange ring surrounds it.
+        // The arrow tip is the exact click point; the terracotta ring surrounds it.
         assert_eq!(image.get_pixel(40, 60), &Rgba([16, 18, 20, 255]));
         let ring = image.get_pixel(40, 78);
-        assert!(ring[0] > 200 && ring[1] < 160, "ring={ring:?}");
+        assert!(ring[0] >= 190 && ring[1] < 160, "ring={ring:?}");
     }
 
     #[test]
@@ -224,7 +224,7 @@ mod tests {
             1.0,
         );
         assert_eq!(image.get_pixel(20, 20), &Rgba([255, 255, 255, 255]));
-        // Border is orange with a dark outer edge; the interior is untouched.
+        // Border is terracotta with a dark outer edge; the interior is untouched.
         let border = image.get_pixel(8, 10);
         assert!(border[0] > 200 && border[1] < 160, "border={border:?}");
     }

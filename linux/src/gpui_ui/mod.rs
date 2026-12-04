@@ -237,6 +237,7 @@ pub(crate) struct Snapshot {
     pub settings: LaunchSettings,
     pub mcp: McpSettings,
     pub computer_use: ComputerUseSettings,
+    pub desktop_feedback: Option<crate::desktop::feedback::DesktopFeedback>,
     pub autostart: bool,
     pub session: String,
 }
@@ -252,6 +253,7 @@ impl Default for Snapshot {
             settings: LaunchSettings::default(),
             mcp: McpSettings::default(),
             computer_use: ComputerUseSettings::default(),
+            desktop_feedback: None,
             autostart: false,
             session: "unknown".into(),
         }
@@ -499,6 +501,7 @@ impl Console {
             settings: engine.state.settings.clone(),
             mcp: engine.state.mcp.clone(),
             computer_use: engine.state.computer_use.clone(),
+            desktop_feedback: engine.desktop_feedback.clone(),
             autostart: autostart::is_enabled(),
             session: crate::desktop::detect_session().name().to_string(),
         };

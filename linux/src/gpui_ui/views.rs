@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use gpui::{
-    div, img, prelude::*, px, rgb, svg, Context, Div, Image, ImageFormat, ImageSource, MouseButton,
-    ObjectFit, Render, SharedString, Stateful, Window,
+    div, img, prelude::*, px, rgb, rgba, svg, Context, Div, Image, ImageFormat, ImageSource,
+    MouseButton, ObjectFit, Render, SharedString, Stateful, Window,
 };
 
 use super::theme::{Theme, ThemeMode};
@@ -39,6 +39,12 @@ impl Console {
     pub(crate) fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let theme = Theme::new(self.theme_mode, window.appearance());
         self.theme = theme;
+        let feedback = self
+            .snapshot
+            .desktop_feedback
+            .as_ref()
+            .filter(|feedback| feedback.visible())
+            .cloned();
         let mut root = div()
             .relative()
             .flex()
@@ -59,6 +65,11 @@ impl Console {
                     .child(self.render_main(&theme, cx)),
             )
             .child(self.render_status_bar(&theme, cx));
+        if let Some(feedback) = feedback.as_ref() {
+            root = root
+                .border_2()
+                .border_color(rgba((feedback.phase_color() << 8) | 0xff));
+        }
         if self.theme_menu {
             root = root.child(self.render_theme_menu(&theme, cx));
         }
@@ -67,6 +78,9 @@ impl Console {
         }
         if self.dialog.is_some() {
             root = root.child(self.render_wizard(&theme, cx));
+        }
+        if let Some(feedback) = feedback.as_ref() {
+            root = root.child(self.render_desktop_feedback(feedback, &theme));
         }
         if let Some((message, at)) = self.toast.clone() {
             if at.elapsed().as_secs() < 5 {
@@ -4275,6 +4289,179 @@ impl Console {
                         theme,
                         cx,
                     )),
+            )
+    }
+
+    fn render_desktop_feedback(
+        &self,
+        feedback: &crate::desktop::feedback::DesktopFeedback,
+        theme: &Theme,
+    ) -> Div {
+        use crate::desktop::feedback::{FeedbackPhase, StepState};
+        let color = rgba((feedback.phase_color() << 8) | 0xff);
+        let soft = rgba((feedback.phase_color() << 8) | 0x28);
+        let phase_soft = match feedback.phase {
+            FeedbackPhase::Running => rgba(0xf7ba8e28),
+            FeedbackPhase::Completed => rgba(0x98dcb828),
+            FeedbackPhase::Failed => rgba(0xff9e9028),
+        };
+        let description = feedback
+            .error
+            .clone()
+            .unwrap_or_else(|| feedback.description.clone());
+        let mut steps = div().flex().items_center().gap_1p5();
+        for (index, step) in feedback.steps.iter().enumerate() {
+            if index > 0 {
+                steps = steps.child(div().text_size(px(12.)).text_color(theme.muted).child("›"));
+            }
+            let (foreground, background) = match step.state {
+                StepState::Done => (theme.success, theme.success_soft),
+                StepState::Active => (color, soft),
+                StepState::Failed => (theme.danger, rgba(0xff9e9028)),
+                StepState::Pending => (theme.muted, theme.muted_bg),
+            };
+            let marker = if step.state == StepState::Done {
+                "✓".to_string()
+            } else {
+                (index + 1).to_string()
+            };
+            steps = steps.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .h(px(25.))
+                    .px_2()
+                    .rounded(px(7.))
+                    .bg(background)
+                    .border_1()
+                    .border_color(if step.state == StepState::Active {
+                        color
+                    } else {
+                        background
+                    })
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(foreground)
+                            .text_size(px(9.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(foreground)
+                            .child(step.label.clone()),
+                    ),
+            );
+        }
+        div()
+            .absolute()
+            .top(px(58.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(640.))
+                    .rounded(px(12.))
+                    .bg(theme.card)
+                    .border_2()
+                    .border_color(color)
+                    .px_3()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .w(px(25.))
+                                            .h(px(25.))
+                                            .rounded(px(7.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgb(crate::desktop::feedback::TERRACOTTA))
+                                            .text_size(px(10.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child("AI"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(format!(
+                                                        "电脑控制 · {}",
+                                                        feedback.title
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(
+                                                        if feedback.phase == FeedbackPhase::Failed {
+                                                            theme.danger
+                                                        } else {
+                                                            theme.secondary
+                                                        },
+                                                    )
+                                                    .truncate()
+                                                    .child(description),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(phase_soft)
+                                    .text_size(px(10.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(feedback.phase_label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(steps)
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.muted)
+                                    .child(feedback.context.clone()),
+                            ),
+                    ),
             )
     }
 

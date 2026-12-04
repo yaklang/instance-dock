@@ -790,11 +790,20 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .clamp(1, 3) as u32;
+            let feedback = engine.begin_desktop_feedback(
+                "desktop_click",
+                "点击界面",
+                format!("点击坐标 ({x:.0}, {y:.0})"),
+                "电脑桌面",
+                &["定位", "点击"],
+            );
+            engine.advance_desktop_feedback(feedback, 1);
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.click(x, y, button, count))
             {
                 Ok(()) => {
+                    engine.finish_desktop_feedback(feedback);
                     let scale = engine
                         .desktop
                         .as_ref()
@@ -804,7 +813,10 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                         json!({ "status": "clicked", "x": x, "y": y, "count": count, "scale": scale }),
                     )
                 }
-                Err(error) => tool_error(&error.to_string()),
+                Err(error) => {
+                    engine.fail_desktop_feedback(feedback, error.to_string());
+                    tool_error(&error.to_string())
+                }
             }
         }
         "desktop_type_text" => {
@@ -817,14 +829,27 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
             if text.len() > 20_000 {
                 return tool_error("text is too long");
             }
+            let characters = text.chars().count();
+            let feedback = engine.begin_desktop_feedback(
+                "desktop_type_text",
+                "输入文本",
+                format!("输入 {characters} 个字符"),
+                "电脑桌面",
+                &["聚焦", "输入"],
+            );
+            engine.advance_desktop_feedback(feedback, 1);
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.type_text(text))
             {
                 Ok(()) => {
-                    tool_result(json!({ "status": "typed", "characters": text.chars().count() }))
+                    engine.finish_desktop_feedback(feedback);
+                    tool_result(json!({ "status": "typed", "characters": characters }))
                 }
-                Err(error) => tool_error(&error.to_string()),
+                Err(error) => {
+                    engine.fail_desktop_feedback(feedback, error.to_string());
+                    tool_error(&error.to_string())
+                }
             }
         }
         "desktop_press_key" => {
@@ -848,14 +873,36 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 }
                 Some(_) => return tool_error("modifiers must be an array"),
             };
+            let description = if modifiers.is_empty() {
+                format!("按下 {key}")
+            } else {
+                format!(
+                    "按下 {}",
+                    std::iter::once(key)
+                        .chain(modifiers.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" + ")
+                )
+            };
+            let feedback = engine.begin_desktop_feedback(
+                "desktop_press_key",
+                "按下按键",
+                description,
+                "电脑桌面",
+                &["按键"],
+            );
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.press_key(key, &modifiers))
             {
                 Ok(()) => {
+                    engine.finish_desktop_feedback(feedback);
                     tool_result(json!({ "status": "pressed", "key": key, "modifiers": modifiers }))
                 }
-                Err(error) => tool_error(&error.to_string()),
+                Err(error) => {
+                    engine.fail_desktop_feedback(feedback, error.to_string());
+                    tool_error(&error.to_string())
+                }
             }
         }
         "desktop_scroll" => {
@@ -871,9 +918,26 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
                 Some(value) if value != 0 => value.clamp(-20, 20) as i32 * amount,
                 _ => amount,
             };
+            let feedback = engine.begin_desktop_feedback(
+                "desktop_scroll",
+                "滚动页面",
+                if dy > 0 {
+                    format!("向上滚动 {} 格", dy)
+                } else {
+                    format!("向下滚动 {} 格", dy.unsigned_abs())
+                },
+                "电脑桌面",
+                &["滚动"],
+            );
             match engine.desktop_mut().and_then(|desktop| desktop.scroll(dy)) {
-                Ok(()) => tool_result(json!({ "status": "scrolled", "dy": dy })),
-                Err(error) => tool_error(&error.to_string()),
+                Ok(()) => {
+                    engine.finish_desktop_feedback(feedback);
+                    tool_result(json!({ "status": "scrolled", "dy": dy }))
+                }
+                Err(error) => {
+                    engine.fail_desktop_feedback(feedback, error.to_string());
+                    tool_error(&error.to_string())
+                }
             }
         }
         "desktop_activate_window" => {
@@ -883,25 +947,43 @@ fn call_tool(params: Option<&Value>, engine: &Arc<Mutex<Engine>>) -> Value {
             let Some(window_id) = arguments.get("window_id").and_then(Value::as_str) else {
                 return tool_error("window_id is required");
             };
+            let feedback = engine.begin_desktop_feedback(
+                "desktop_activate_window",
+                "切换窗口",
+                format!("切换到 {window_id}"),
+                "电脑桌面",
+                &["切换窗口"],
+            );
             if let Some(raw) = window_id.strip_prefix("chrome:") {
                 let Ok(id) = raw.parse::<uuid::Uuid>() else {
+                    engine.fail_desktop_feedback(feedback, "managed window id is invalid");
                     return tool_error("managed window id is invalid");
                 };
-                match engine.focus(id) {
+                return match engine.focus(id) {
                     Ok(()) => {
-                        return tool_result(
+                        engine.finish_desktop_feedback(feedback);
+                        tool_result(
                             json!({ "status": "activated", "window_id": window_id, "via": "cdp" }),
                         )
                     }
-                    Err(error) => return tool_error(&error.to_string()),
-                }
+                    Err(error) => {
+                        engine.fail_desktop_feedback(feedback, error.to_string());
+                        tool_error(&error.to_string())
+                    }
+                };
             }
             match engine
                 .desktop_mut()
                 .and_then(|desktop| desktop.activate(window_id))
             {
-                Ok(()) => tool_result(json!({ "status": "activated", "window_id": window_id })),
-                Err(error) => tool_error(&error.to_string()),
+                Ok(()) => {
+                    engine.finish_desktop_feedback(feedback);
+                    tool_result(json!({ "status": "activated", "window_id": window_id }))
+                }
+                Err(error) => {
+                    engine.fail_desktop_feedback(feedback, error.to_string());
+                    tool_error(&error.to_string())
+                }
             }
         }
         other => tool_error(&format!("Unknown tool: {other}")),
