@@ -15,7 +15,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let launchAtLogin = LaunchAtLoginManager()
     private lazy var mcp = YTrayMCPController(store: store)
     private let appUpdater = AppUpdateManager.shared
-    private lazy var nativeControl = NativeControlServer(store: store)
+    private lazy var nativeControl = NativeControlServer(store: store, pageMCP: mcp)
     private lazy var edgeDock = YTrayEdgeDockController(store: store) { [weak self] anchor, onLeft in
         self?.showWidgetFromEdge(anchor: anchor, onLeft: onLeft)
     }

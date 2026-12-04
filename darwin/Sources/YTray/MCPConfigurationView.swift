@@ -68,7 +68,9 @@ struct MCPConfigurationView: View {
     private var endpoint: String {
         selection == .browser ? controller.endpoint : "http://127.0.0.1:\(controller.configuredPort)/system/mcp"
     }
-    private var canCopy: Bool { controller.phase == .running && configuration != nil }
+    private var canCopy: Bool {
+        controller.phase == .running && (selection != .browser || controller.isEnabled) && configuration != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {

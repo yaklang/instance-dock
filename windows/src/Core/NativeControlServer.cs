@@ -38,7 +38,8 @@ namespace YTray.Core
                     using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
                     using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
                     var line = await reader.ReadLineAsync().ConfigureAwait(false);
-                    var response = Application.Current.Dispatcher.Invoke(() => Handle(line));
+                    var response = await Application.Current.Dispatcher
+                        .InvokeAsync(() => HandleAsync(line)).Task.Unwrap().ConfigureAwait(false);
                     await writer.WriteLineAsync(response).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
@@ -60,7 +61,7 @@ namespace YTray.Core
                 PipeOptions.Asynchronous, 4096, 4096, security);
         }
 
-        private string Handle(string? line)
+        internal async Task<string> HandleAsync(string? line)
         {
             try
             {
@@ -70,6 +71,29 @@ namespace YTray.Core
                 var request = JObject.Parse(requestLine);
                 switch (request.Value<string>("action"))
                 {
+                    case "get_status":
+                        return JsonConvert.SerializeObject(new
+                        {
+                            ok = true,
+                            version = YTrayBuildInfo.Version,
+                            protocolVersion = 1,
+                            defaultRuntimeId = _store.DefaultRuntime?.Id,
+                            runtimes = _store.Runtimes.Select(runtime => new { id = runtime.Id, name = runtime.DisplayTitle }),
+                            services = McpServices(),
+                        });
+                    case "launch_browser":
+                        return LaunchBrowser(request);
+                    case "set_mcp_enabled":
+                        if (request["enabled"]?.Type != JTokenType.Boolean)
+                            throw new InvalidOperationException("MCP 开关状态无效");
+                        await SetMcpEnabled(request.Value<string>("service"), request.Value<bool>("enabled"));
+                        return JsonConvert.SerializeObject(new { ok = true, services = McpServices() });
+                    case "get_mcp_configuration":
+                        return JsonConvert.SerializeObject(new
+                        {
+                            ok = true,
+                            configuration = McpConfigurationFor(request.Value<string>("service")),
+                        });
                     case "list_history":
                         return JsonConvert.SerializeObject(new
                         {
@@ -115,6 +139,72 @@ namespace YTray.Core
             {
                 return JsonConvert.SerializeObject(new { ok = false, error = error.Message });
             }
+        }
+
+        private object[] McpServices()
+        {
+            var browserEnabled = _store.BrowserUseConfiguration != null;
+            return new object[]
+            {
+                new { id = "instances", enabled = _store.IsMcpAvailable, ready = _store.IsMcpAvailable },
+                new { id = "browser", enabled = browserEnabled, ready = browserEnabled },
+                new { id = "computer", enabled = _store.SystemControl.IsEnabled, ready = _store.SystemControl.IsRunning },
+            };
+        }
+
+        private string McpConfigurationFor(string? service)
+        {
+            var config = service switch
+            {
+                "instances" when _store.IsMcpAvailable => McpConfiguration.YTray,
+                "browser" => _store.BrowserUseConfiguration,
+                "computer" when _store.SystemControl.IsRunning => _store.SystemControl.ConfigurationJSON,
+                _ => null,
+            };
+            return config ?? throw new InvalidOperationException("YTray MCP 服务尚未就绪");
+        }
+
+        private async Task SetMcpEnabled(string? service, bool enabled)
+        {
+            switch (service)
+            {
+                case "instances":
+                    if (!enabled) _store.StopMcpService();
+                    else if (!_store.StartMcpService()) throw new InvalidOperationException(_store.McpStatusMessage);
+                    break;
+                case "browser":
+                    _store.SetBrowserUseEnabled(enabled);
+                    break;
+                case "computer":
+                    if (enabled && !_store.SystemControl.IsEnabled &&
+                        MessageBox.Show("允许 Memfit 启用 YTray 电脑控制？", "YTray", MessageBoxButton.YesNo,
+                            MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                        throw new InvalidOperationException("YTray 电脑控制未获授权");
+                    await _store.SetComputerControlEnabledAsync(enabled);
+                    break;
+                default:
+                    throw new InvalidOperationException("不支持的 YTray MCP 服务");
+            }
+        }
+
+        private string LaunchBrowser(JObject request)
+        {
+            if (_store.IsLaunching) throw new InvalidOperationException("YTray 正在启动另一个浏览器实例");
+            var runtimeId = request.Value<string>("runtimeId");
+            var runtime = string.IsNullOrEmpty(runtimeId)
+                ? _store.DefaultRuntime
+                : Guid.TryParse(runtimeId, out var id) ? _store.Runtimes.FirstOrDefault(item => item.Id == id) : null;
+            if (runtime == null) throw new InvalidOperationException("没有找到可启动的浏览器");
+
+            var configuration = _store.QuickLaunchConfiguration(usePresetProxy: false)
+                ?? throw new InvalidOperationException("无法读取 YTray 的浏览器启动配置");
+            configuration.DefaultRuntimeID = runtime.Id;
+            var targets = BrowserEngineDiscovery.Find(null).Where(target => target.EffectiveFrontendId == "memfit").ToList();
+            if (targets.Count == 1) configuration.EngineTarget = targets[0];
+            if (!_store.Launch(LaunchMode.Quick, configuration, launchUsesProxy: false)
+                || _store.LaunchingInstanceID is not Guid instanceId)
+                throw new InvalidOperationException(_store.ErrorMessage ?? "YTray 无法启动浏览器");
+            return JsonConvert.SerializeObject(new { ok = true, instanceId });
         }
 
         public void Dispose()

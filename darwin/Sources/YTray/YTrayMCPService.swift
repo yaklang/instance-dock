@@ -63,18 +63,21 @@ final class YTrayMCPController: ObservableObject {
     }
 
     func startIfEnabled() {
-        guard isEnabled else {
-            phase = .stopped
-            return
-        }
-        start()
+        reconcileServices()
     }
 
     func setEnabled(_ enabled: Bool) {
-        guard enabled != isEnabled else { return }
         isEnabled = enabled
         defaults.set(enabled, forKey: Self.enabledKey)
-        if enabled { start() } else { stop() }
+        reconcileServices()
+    }
+
+    func reconcileServices() {
+        if isEnabled || store.systemControl.isActive {
+            if phase != .running { start() }
+        } else {
+            stop()
+        }
     }
 
     @discardableResult
@@ -92,7 +95,7 @@ final class YTrayMCPController: ObservableObject {
         }
         configuredPort = port
         defaults.set(port, forKey: Self.portKey)
-        if isEnabled { start() }
+        if isEnabled || store.systemControl.isActive { start() }
         return true
     }
 
@@ -166,6 +169,7 @@ final class YTrayMCPController: ObservableObject {
             return await store.systemControl.handleHTTP(request, port: configuredPort)
         }
         guard cleanPath == "/mcp" else { return .text(404, "Not Found") }
+        guard isEnabled else { return .text(503, "YTray browser MCP is disabled") }
         guard validHost(request.headers["host"]) else { return .text(403, "Invalid Host") }
         guard validOrigin(request.headers["origin"]) else { return .text(403, "Invalid Origin") }
         guard validAuthorization(request.headers["authorization"]) else {
