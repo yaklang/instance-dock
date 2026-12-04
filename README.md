@@ -1,10 +1,5 @@
 # YTray
 
-
-**v0.3.1：macOS 电脑控制反馈升级。** 新增平滑陶土红边缘氛围灯、飞镖光标和动作状态提示，延长操作后的可见驻留，简化控制页与 MCP 参数；Windows 保留 v0.3.0 的原生电脑操纵和约 5 MiB 离线安装包。[完整更新记录](CHANGELOG.md)。
-
-Windows 与 macOS 均支持应用内更新。在“设置 → YTray 更新”点击“更新”，完成下载、校验和安装后自动重新打开，保留浏览器配置、实例和已安装运行时。[更新与发布说明](docs/UPDATES.md)。
-
 <p align="center">
   <img alt="YTray 应用图标" src="assets/app-icon/YTray.png" width="128"><br>
   <strong>多身份浏览器实例工作台</strong><br>
@@ -23,7 +18,9 @@ Windows 与 macOS 均支持应用内更新。在“设置 → YTray 更新”点
   <a href="https://aliyun-oss.yaklang.com/ytray/latest.json">发布清单</a>
 </p>
 
-![YTray 快速配置与侧栏](/docs/images/v0.1.0/ytray-manager-overview.png)
+![YTray Windows 运行中心，显示隔离实例、启动设置和可恢复会话](ytray-design-concepts/production-dark-v1/01-overview-runtime-center.png)
+
+*Windows v0.3.6 预览构建，截图使用示例数据。*
 
 YTray 面向安全测试、开发联调和多账号运营：管理员、普通用户、访客或不同租户可以同时保持登录，不需要反复退出，也不会把 Cookie、缓存和插件状态混在一起。
 
@@ -45,7 +42,7 @@ YTray 不修改系统浏览器的名称、Bundle ID、签名或默认浏览器�
 
 ## 开机启动是一级功能
 
-![YTray 开机启动页面](/docs/images/v0.1.0/ytray-launch-at-login.png)
+![Windows 设置页中的开机自动启动和界面主题](ytray-design-concepts/production-dark-v1/06-settings.png)
 
 安装版第一次启动时，YTray 会尝试默认开启开机启动，并把结果明确告诉用户：
 
@@ -59,8 +56,12 @@ YTray 不修改系统浏览器的名称、Bundle ID、签名或默认浏览器�
 
 ## 主操作台
 
+在 Windows 运行中心可选择浏览器运行时、代理、环境模板和接入应用。可以从实例页查看独立身份的运行状态并恢复历史会话。
+
+[实例详情](ytray-design-concepts/production-dark-v1/02-instances.png) · [浏览器来源](ytray-design-concepts/production-dark-v1/03-browsers.png) · [网络与代理](ytray-design-concepts/production-dark-v1/04-proxy-and-launch.png) · [本地插件](ytray-design-concepts/production-dark-v1/05-plugins.png) · [环境模板](ytray-design-concepts/production-dark-v1/07-environments.png)
+
 <p align="center">
-  <img src="docs/images/v0.1.0/ytray-widget.png" width="420" alt="YTray 小组件中的代理、运行实例、历史和开机启动入口">
+  <img src="ytray-design-concepts/production-dark-v1/09-widget.png" width="390" alt="Windows 托盘小组件中的直连、代理启动、实例和历史恢复">
 </p>
 
 小组件把高频动作放在一起：
@@ -74,6 +75,12 @@ YTray 不修改系统浏览器的名称、Bundle ID、签名或默认浏览器�
 
 桌面贴边入口提供同一个面板，也可以只展开直连与代理两个启动按钮。面板默认失焦隐藏，PIN 后保持显示。
 
+## Windows 浏览器页面与电脑控制
+
+在侧栏「MCP」可分别启用浏览器实例编排、浏览器页面控制和电脑控制，并复制连接配置。网页操作可按标签页观察、点击和填表。桌面操作可读取窗口与控件，执行点击、输入和滚动。 [Windows 使用说明](windows/README.md)
+
+![Windows MCP 网关页，显示三个可独立配置的 MCP 服务](ytray-design-concepts/production-dark-v1/08-mcp.png)
+
 ## macOS 浏览器页面与电脑控制
 
 macOS 小组件提供“电脑控制”开关和“MCP 复制”入口。AI 可以通过浏览器 CDP 读取页面或执行 JavaScript，也可以在用户开启会话并授予系统权限后，通过 Swift 原生后端读取 AX 树、截图、点击、输入、按键、滚动、启动应用和切换窗口。电脑控制默认关闭，支持权限引导、重开应用和临时会话；陶土红边缘氛围灯、飞镖光标、动作提示与最近操作让执行过程清晰可见。
@@ -82,7 +89,7 @@ macOS 小组件提供“电脑控制”开关和“MCP 复制”入口。AI 可�
 
 ## 下载与平台支持
 
-最新版本由 [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) 和 [Yaklang OSS](https://aliyun-oss.yaklang.com/ytray/releases.json) 同步提供。
+最新版本和发布记录可在以下页面查看。 [GitHub Releases](https://github.com/yaklang/ytray/releases/latest) · [Yaklang OSS](https://aliyun-oss.yaklang.com/ytray/releases.json) · [更新记录](CHANGELOG.md)
 
 | 平台 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -95,6 +102,8 @@ Windows on ARM 当前可以通过系统兼容层运行 x64 版；项目暂未发
 
 安装版会通过 OSS `latest.json` 自动检查 YTray 自身更新。Windows 下载对应架构的官方 Setup，校验大小和 SHA-256 后静默安装并重新启动；macOS 下载对应架构的官方 DMG，校验大小、SHA-256、Bundle ID、版本与开发者签名后替换当前 `.app`，失败时恢复旧版本。写入 `/Applications` 时仍会显示 macOS 的系统管理员授权窗口。
 
+两端均可从「设置 → YTray 更新」安装，更新后保留配置、实例和浏览器运行时。 [更新与发布说明](docs/UPDATES.md)
+
 Release CI 支持 Developer ID hardened runtime 签名，并在 Apple 账号凭据齐全时分别公证、装订 `.app` 与 DMG；Windows 也支持与 CapTray 相同的 Azure 代码签名凭据。若仓库没有配置相应 secrets，流程会明确降级为临时签名或未签名安装包。此时若 Gatekeeper 阻止首次打开，请在 Finder 中右键 YTray，选择“打开”，并确认只从本仓库 Release 或上述 OSS 路径下载。
 
 ## 使用流程
@@ -104,7 +113,7 @@ Release CI 支持 Developer ID hardened runtime 签名，并在 Apple 账号凭�
 3. YTray 为新实例分配独立用户目录和本地调试端口，并加载选择的插件。
 4. 在小组件或“运行与历史”中管理实例；停止后可从历史恢复同一个身份。
 
-![YTray 自定义启动向导](/docs/images/v0.1.0/ytray-custom-launch.png)
+![Windows 自定义启动向导中的环境模板、接入应用和运行时选择](ytray-design-concepts/production-dark-v1/10-custom-launch.png)
 
 ### MCP（Agent 控制）
 
