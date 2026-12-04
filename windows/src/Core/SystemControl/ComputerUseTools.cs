@@ -92,7 +92,7 @@ namespace YTray.Core.SystemControl
             var type = Input(); type["text"] = Property("string", "Text to enter."); type["element_index"] = Property("integer", "Select a writable control for background input. Optional when typing into the focused field in foreground mode.");
             type["input_method"] = new JObject { ["type"] = "string", ["enum"] = new JArray("keyboard", "window_message"),
                 ["description"] = "Foreground input only. Use Unicode keyboard input or window_message for a compatible window. Select, type, and submit separately with window_message." };
-            type["replace"] = Property("boolean", "Select all in the focused field before typing; default false.");
+            type["replace"] = Property("boolean", "Replace the entire field value. In background mode specify a numbered writable control. Empty text clears the field. Defaults to false.");
             type["submit"] = Property("boolean", "Press Enter after successful typing and return only the final state; default false.");
             var key = Input(); key["key"] = Property("string", "Key or chord, e.g. ctrl+l, ctrl+t, enter, ctrl+a.");
             var scroll = Input(); scroll["direction"] = new JObject { ["type"] = "string", ["enum"] = new JArray("up", "down", "left", "right") };
@@ -131,7 +131,7 @@ namespace YTray.Core.SystemControl
                         ["path"] = Property("string", "Absolute Windows filesystem path to the folder."), ["delivery_mode"] = DeliveryMode() }, "path"));
                 tools.Add(Tool("activate_window", "Bring a window to the front, restore it if minimized, and return its latest state. Requires explicit foreground mode.", activate, "window_id"));
                 tools.Add(Tool("click", "Invoke a supported control in the background. Physical clicks require explicit foreground mode. Image clicks verify the target using state_id. Use the popup's own window_id and state_id for popup coordinates.", click, "window_id"));
-                tools.Add(Tool("type_text", "Append text to a numbered writable control in the background. Focused keyboard input, replace and submit require explicit foreground mode.", type, "window_id", "text"));
+                tools.Add(Tool("type_text", "Append or replace text in a numbered writable control in the background. Background replacement is verified by reading back the control value. Focused keyboard input and submit require explicit foreground mode.", type, "window_id", "text"));
                 tools.Add(Tool("press_key", "Send a key or chord to a window in explicit foreground mode. Returns updated state.", key, "window_id", "key"));
                 tools.Add(Tool("scroll", "Use a supported scroll control in the background. Physical wheel input requires explicit foreground mode. Returns updated state.", scroll, "window_id", "direction"));
                 if (grant?.AllowForeground != false) {
@@ -787,7 +787,7 @@ namespace YTray.Core.SystemControl
             if (!foreground) {
                 if (target == null) throw ForegroundRequired("主屏输入");
                 if (name == "press_key") throw ForegroundRequired("按键");
-                if (replace || submit) throw ForegroundRequired("组合文本输入");
+                if (submit) throw ForegroundRequired("提交文本");
                 if (inputMethod != null) throw ForegroundRequired("指定键盘输入方式");
             }
 

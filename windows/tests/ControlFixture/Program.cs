@@ -26,8 +26,9 @@ namespace YTray.ControlFixture
             }
             if (args.Length == 0) args = new[] { Path.Combine(Path.GetTempPath(), "ytray-launched-fixture-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".json") };
             var captureWindowText = args.Length == 2 && args[1] == "--capture-window-text";
-            if (args.Length != 1 && !captureWindowText) return;
-            var app = new Application(); var window = new Window { Title = "YTray Control Fixture", Width = 640, Height = 600, Left = 60, Top = 60, Topmost = true };
+            var noActivate = args.Length == 2 && args[1] == "--no-activate";
+            if (args.Length != 1 && !captureWindowText && !noActivate) return;
+            var app = new Application(); var window = new Window { Title = "YTray Control Fixture", Width = 640, Height = 600, Left = 60, Top = 60, Topmost = true, ShowActivated = !noActivate };
             var blocker = Path.GetFileName(args[0]).StartsWith("blocker", StringComparison.Ordinal);
             window.Background = blocker ? System.Windows.Media.Brushes.Magenta : System.Windows.Media.Brushes.AliceBlue;
             var panel = new StackPanel { Margin = new Thickness(24) }; window.Content = panel;

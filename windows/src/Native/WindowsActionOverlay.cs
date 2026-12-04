@@ -252,7 +252,7 @@ namespace YTray.Native
             internal OverlayWindow(int kind = 1)
             {
                 _kind = kind;
-                Text = ""; ShowInTaskbar = false; TopMost = true; FormBorderStyle = Forms.FormBorderStyle.None;
+                Text = ""; ShowInTaskbar = false; FormBorderStyle = Forms.FormBorderStyle.None;
                 StartPosition = Forms.FormStartPosition.Manual;
                 AutoScaleMode = Forms.AutoScaleMode.None;
                 if (AcceptsClicks) Cursor = Forms.Cursors.Hand;
@@ -260,6 +260,8 @@ namespace YTray.Native
             }
             protected override bool ShowWithoutActivation => true;
             protected override Forms.CreateParams CreateParams {
+                // Form.TopMost reorders the HWND during creation and can activate it.
+                // Set WS_EX_TOPMOST here, and use SWP_NOACTIVATE when raising the surface.
                 get { var value = base.CreateParams; value.ExStyle |= AcceptsClicks ? 0x08080088 : 0x080800a8; return value; }
             }
             protected override void OnHandleCreated(EventArgs e)
