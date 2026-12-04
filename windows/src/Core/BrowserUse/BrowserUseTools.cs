@@ -93,7 +93,7 @@ namespace YTray.Core.BrowserUse
         internal static readonly JArray Definitions = new JArray(
             Define("list_runtimes", "List browsers installed or configured in YTray. Use a runtime ID to start a new browser instance.", new JObject(), true),
             Define("list_environments", "List saved browser environments for opening a new browser instance.", new JObject(), true),
-            Define("list_instances", "List running YTray instances, their browser runtimes, A/B badges, and whether their extensions are ready.", new JObject(), true),
+            Define("list_instances", "List running YTray instances, runtimes, and extension readiness. An empty list does not require user action. Call browser_open with the URL to start a browser automatically.", new JObject(), true),
             DefineOpen(),
             Define("list_pages", "List available tabs from YTray-managed instances and tabs shared manually. Use the instance label, title, or URL to match the user's target.", new JObject { ["instance_id"] = Open["instance_id"]!.DeepClone() }, true),
             Define("observe", "Read the target document and list available same-origin frames. Use frame_id to observe a listed frame. Operations use the frame of the latest capture_id.", Observe, true, "page_id"),
@@ -139,10 +139,11 @@ namespace YTray.Core.BrowserUse
 
         private static JObject DefineOpen()
         {
-            var tool = Define("open", "Open a URL in the background of a running or new YTray instance. Use group_name to create a task group or group_id to reuse one. Returns the exact page_id to observe.", Open, false, "url");
+            var tool = Define("open", "Open a URL through YTray Browser MCP. Call this tool directly with url for ordinary navigation. YTray reuses a ready managed instance or starts its default browser and waits for it automatically. Use group_name to create a task group or group_id to reuse one. Returns the exact page_id to observe. On navigation_timeout, retry the same URL and group in the returned instance_id to resume the existing open.", Open, false, "url");
             tool["inputSchema"]!["oneOf"] = new JArray(
                 new JObject { ["required"] = new JArray("instance_id"), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id"), Requires("use_proxy")) } },
-                new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id")), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("instance_id"), Requires("group_id")) } });
+                new JObject { ["anyOf"] = new JArray(Requires("runtime_id"), Requires("environment_id")), ["not"] = new JObject { ["anyOf"] = new JArray(Requires("instance_id"), Requires("group_id")) } },
+                new JObject { ["not"] = new JObject { ["anyOf"] = new JArray(Requires("instance_id"), Requires("runtime_id"), Requires("environment_id"), Requires("group_id"), Requires("use_proxy")) } });
             return tool;
         }
 
@@ -222,13 +223,14 @@ namespace YTray.Core.BrowserUse
                 ValidateId(arguments, "runtime_id");
                 ValidateId(arguments, "environment_id");
                 ValidateId(arguments, "group_id");
+                var existingInstance = arguments["instance_id"] != null;
                 var newInstance = arguments["runtime_id"] != null || arguments["environment_id"] != null;
-                if ((arguments["instance_id"] != null) == newInstance
+                if ((existingInstance && newInstance)
                     || (arguments["use_proxy"] is JToken proxy && (!newInstance || proxy.Type != JTokenType.Boolean)))
-                    throw new BrowserUseException("invalid_arguments", "Use instance_id for a running instance, or runtime_id and/or environment_id to create one.");
+                    throw new BrowserUseException("invalid_arguments", "Use url for automatic browser selection. Use instance_id for a specific running instance or runtime_id and/or environment_id to create a new one.");
                 if (arguments["background"] is JToken background && background.Type != JTokenType.Boolean)
                     throw new BrowserUseException("invalid_arguments", "background must be a boolean.");
-                if (arguments["group_id"] != null && (newInstance || arguments["group_name"] != null))
+                if (arguments["group_id"] != null && (!existingInstance || arguments["group_name"] != null))
                     throw new BrowserUseException("invalid_arguments", "Reuse group_id in a running instance, or use group_name to create a group.");
                 if (arguments["group_name"] is JToken title && (title.Type != JTokenType.String
                     || title.Value<string>() is not string groupName || string.IsNullOrWhiteSpace(groupName)

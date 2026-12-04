@@ -35,6 +35,7 @@ namespace YTray.Core.BrowserUse
         private readonly SemaphoreSlim _connections = new SemaphoreSlim(ConnectionLimit);
         private readonly SemaphoreSlim _pipeConnections = new SemaphoreSlim(SharedPageLimit + InstanceLimit + 4);
         private readonly SemaphoreSlim _focus = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _automaticOpen = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _pageSlots = new SemaphoreSlim(SharedPageLimit);
         private readonly SemaphoreSlim _instanceSlots = new SemaphoreSlim(InstanceLimit);
         private readonly ConcurrentDictionary<string, BrowserUseSession> _sessions = new ConcurrentDictionary<string, BrowserUseSession>();
@@ -281,7 +282,7 @@ namespace YTray.Core.BrowserUse
                         ["protocolVersion"] = requested != null && ProtocolVersions.Contains(requested) ? requested : ProtocolVersions[0],
                         ["capabilities"] = new JObject { ["tools"] = new JObject() },
                         ["serverInfo"] = new JObject { ["name"] = "ytray-browser", ["version"] = YTrayBuildInfo.Version },
-                        ["instructions"] = "Open a background tab with browser_open and reuse its group_id for the task. Observe with browser_observe, using a listed frame_id for an embedded document or browser_observe_selection for a user-selected element. Re-observe after navigation or a stale node. For submissions, use browser_click with expect containing require_readback=true, the expected new text or URL, and the request method and path when known. If the outcome is observed or unverified, open a fresh read-only result page in this task and pass its open action_id as readback_action_id to browser_verify_action with the expected saved record text. Check the result before proceeding. Never repeat a submission just because verification timed out. Use browser_request_handoff and browser_wait_handoff for manual steps. Observe again after resume. Call browser_focus only when the user asks for foreground activation.",
+                        ["instructions"] = "Start a task with browser_open using url and an optional group_name. YTray automatically reuses a ready managed instance or starts its default browser. Reuse the returned instance_id and group_id for subsequent tabs in the task. Observe with browser_observe, using a listed frame_id for an embedded document or browser_observe_selection for a user-selected element. Re-observe after navigation or a stale node. For submissions, use browser_click with expect containing require_readback=true, the expected new text or URL, and the request method and path when known. If the outcome is observed or unverified, open a fresh read-only result page in this task and pass its open action_id as readback_action_id to browser_verify_action with the expected saved record text. Check the result before proceeding. Never repeat a submission just because verification timed out. Use browser_request_handoff and browser_wait_handoff for manual steps. Observe again after resume. Call browser_focus only when the user asks for foreground activation.",
                     };
                     break;
                 case "ping": result = new JObject(); break;
@@ -652,46 +653,75 @@ namespace YTray.Core.BrowserUse
             deadline.CancelAfter(TimeSpan.FromSeconds(65));
             var runtimeId = (string?)arguments["runtime_id"];
             var environmentId = (string?)arguments["environment_id"];
-            var created = runtimeId != null || environmentId != null;
-            var instanceId = created ? (Guid?)null : Guid.Parse((string)arguments["instance_id"]!);
+            var instanceId = arguments.Value<string>("instance_id") is string target ? Guid.Parse(target) : (Guid?)null;
+            var automatic = instanceId == null && runtimeId == null && environmentId == null;
             var url = new Uri((string)arguments["url"]!);
+            var background = (bool?)arguments["background"] != false;
+            var groupName = ((string?)arguments["group_name"])?.Trim();
+            var groupId = (string?)arguments["group_id"];
+            var locked = false;
             try
             {
-                var id = await OnDispatcherAsync(() =>
+                // Keep two automatic requests from racing between instance selection and open.
+                if (automatic)
                 {
-                    if (created) return store.LaunchForBrowserUse(runtimeId == null ? (Guid?)null : Guid.Parse(runtimeId), url,
-                        (bool?)arguments["use_proxy"] == true, environmentId == null ? (Guid?)null : Guid.Parse(environmentId)).Id;
+                    await _automaticOpen.WaitAsync(deadline.Token).ConfigureAwait(false);
+                    locked = true;
+                }
+                var selected = await OnDispatcherAsync(() =>
+                {
+                    if (automatic)
+                    {
+                        var ready = store.RunningInstances
+                            .Where(instance => !instance.IsStopping && store.IsBrowserEnvironmentConnected(instance)
+                                && _instances.TryGetValue(instance.Id, out var connection) && connection.IsConnected
+                                && (connection.SupportsOpenOptions || (!background && groupName == null)))
+                            .OrderByDescending(instance => instance.StartedAt)
+                            .FirstOrDefault();
+                        if (ready != null) return (Id: ready.Id, Created: false, Starting: false);
+                        if (store.LaunchingInstanceID is Guid starting
+                            && store.RunningInstances.Any(instance => instance.Id == starting && !instance.IsStopping))
+                            return (Id: starting, Created: false, Starting: true);
+                    }
+                    if (instanceId == null)
+                    {
+                        var launched = store.LaunchForBrowserUse(runtimeId == null ? (Guid?)null : Guid.Parse(runtimeId), url,
+                            (bool?)arguments["use_proxy"] == true, environmentId == null ? (Guid?)null : Guid.Parse(environmentId));
+                        return (Id: launched.Id, Created: true, Starting: true);
+                    }
                     var instance = store.RunningInstances.FirstOrDefault(item => item.Id == instanceId && !item.IsStopping);
                     if (instance != null)
                     {
                         if (!store.IsBrowserEnvironmentConnected(instance))
                             throw new BrowserUseException("environment_disconnected", "Restart this instance to restore its saved browser environment.", instanceId);
-                        return instance.Id;
+                        return (Id: instance.Id, Created: false, Starting: false);
                     }
                     throw new BrowserUseException("instance_not_found", "Choose a running instance from browser_list_instances.");
                 }, deadline.Token).ConfigureAwait(false);
+                var id = selected.Id;
                 instanceId = id;
 
                 // A new browser may need to load the extension before the native profile connection appears.
-                var connection = await WaitForInstanceAsync(store, id, created, deadline.Token).ConfigureAwait(false);
-                var (requestId, pageId) = await connection.OpenAsync(url, deadline.Token, (bool?)arguments["background"] != false,
-                    ((string?)arguments["group_name"])?.Trim(), (string?)arguments["group_id"]).ConfigureAwait(false);
+                var connection = await WaitForInstanceAsync(store, id, selected.Starting, deadline.Token).ConfigureAwait(false);
+                var (requestId, pageId) = await connection.OpenAsync(url, deadline.Token, background, groupName, groupId)
+                    .ConfigureAwait(false);
                 if (!_sessions.TryGetValue(pageId, out var page) || page.InstanceId != id || page.OpenRequestId != requestId || !page.IsConnected)
                     throw new BrowserUseException("target_unavailable", "The opened tab is no longer connected. List the instance's pages before retrying.", id);
                 var result = page.Info;
-                result["created_instance"] = created;
+                result["created_instance"] = selected.Created;
                 return result;
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
                 throw new BrowserUseException("open_timeout", "YTray timed out waiting for the extension or target tab. Check the instance's pages before retrying.", instanceId);
             }
+            finally { if (locked) _automaticOpen.Release(); }
         }
 
-        private async Task<BrowserUseInstanceConnection> WaitForInstanceAsync(InstanceStore store, Guid id, bool created, CancellationToken cancellation)
+        private async Task<BrowserUseInstanceConnection> WaitForInstanceAsync(InstanceStore store, Guid id, bool starting, CancellationToken cancellation)
         {
             var wait = Stopwatch.StartNew();
-            var timeout = TimeSpan.FromSeconds(created ? 43 : 6);
+            var timeout = TimeSpan.FromSeconds(starting ? 43 : 6);
             do
             {
                 if (_instances.TryGetValue(id, out var connection) && connection.IsConnected) return connection;
@@ -699,7 +729,7 @@ namespace YTray.Core.BrowserUse
                 {
                     if (!store.RunningInstances.Any(instance => instance.Id == id && !instance.IsStopping))
                     {
-                        if (created && store.LaunchingInstanceID != id && store.ErrorMessage is string failure)
+                        if (starting && store.LaunchingInstanceID != id && store.ErrorMessage is string failure)
                             throw new BrowserUseException("launch_failed", failure, id);
                         throw new BrowserUseException("instance_stopped", "The selected instance stopped while waiting for the extension.", id);
                     }
