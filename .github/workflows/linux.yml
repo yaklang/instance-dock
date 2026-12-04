@@ -3,7 +3,13 @@ name: Linux
 on:
   push:
     branches: [main]
+    paths:
+      - "linux/**"
+      - ".github/workflows/linux.yml"
   pull_request:
+    paths:
+      - "linux/**"
+      - ".github/workflows/linux.yml"
   workflow_dispatch:
 
 permissions:
@@ -28,7 +34,8 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-dev libxtst-dev libxrandr-dev libxcb1-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libfontconfig1-dev libfreetype-dev libssl-dev libvulkan-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev libssl-dev libvulkan-dev \
+            libdbus-1-dev pkg-config \
             xvfb openbox dbus-x11 jq curl unzip rpm appstream
 
       - uses: dtolnay/rust-toolchain@stable
