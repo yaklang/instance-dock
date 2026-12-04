@@ -45,7 +45,7 @@ fn setup(tag: &str) -> (Arc<Mutex<Engine>>, PathBuf) {
         home_url: "about:blank".into(),
         debug_port: 9400,
         profile_root: Some(directory.join("Profiles")),
-        additional_flags: "--headless=new --no-sandbox --disable-gpu".into(),
+        additional_flags: "--headless=new\n--no-sandbox\n--disable-gpu".into(),
         ..Default::default()
     };
     (Arc::new(Mutex::new(engine)), directory)
