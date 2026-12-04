@@ -28,12 +28,16 @@ namespace YTray.Tests
         public Task OpeningAnInstanceThroughMcpDoesNotActivateItsWindow(bool useEnvironment) => RunScenarioAsync(useEnvironment, preview: false);
 
         [TestMethod]
+        public Task AutomaticOpenStartsDefaultBrowserOnceForConcurrentRequests() =>
+            RunScenarioAsync(useEnvironment: false, preview: false, automatic: true);
+
+        [TestMethod]
         public Task BackgroundPreviewAfterVerificationDoesNotActivateItsWindow() => RunScenarioAsync(useEnvironment: false, preview: true);
 
         [TestMethod]
         public Task EmbeddedSubmissionVerifiesAndRecoversWithoutReplaying() => RunScenarioAsync(useEnvironment: false, preview: false, embedded: true);
 
-        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false)
+        private static async Task RunScenarioAsync(bool useEnvironment, bool preview, bool embedded = false, bool automatic = false)
         {
             var chrome = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_CHROME");
             var extension = Environment.GetEnvironmentVariable("YTRAY_BROWSER_FOCUS_EXTENSION");
@@ -53,7 +57,7 @@ namespace YTray.Tests
                 {
                     try
                     {
-                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded);
+                        await VerifyAsync(chrome, extension, port, useEnvironment, preview, embedded, automatic);
                         finished.SetResult(true);
                     }
                     catch (Exception error) { finished.SetException(error); }
@@ -68,7 +72,7 @@ namespace YTray.Tests
             Assert.IsTrue(thread.Join(3000));
         }
 
-        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded)
+        private static async Task VerifyAsync(string chrome, string extension, int port, bool useEnvironment, bool checkPreview, bool embedded, bool automatic)
         {
             var root = Path.Combine(Path.GetTempPath(), "ytray-browser-focus-" + Guid.NewGuid().ToString("N"));
             var installed = Path.Combine(ExtensionInstaller.PluginsRoot(root), "focus-test");
@@ -155,6 +159,21 @@ namespace YTray.Tests
             Assert.AreNotEqual(IntPtr.Zero, hook);
             try
             {
+                if (automatic)
+                {
+                    var opened = await Task.WhenAll(
+                        Call("browser_open", new JObject { ["url"] = origin.DirectURL, ["group_name"] = "First task" }),
+                        Call("browser_open", new JObject { ["url"] = origin.DirectURL + "?second", ["group_name"] = "Second task" }));
+                    var defaultInstance = store.RunningInstances.Single();
+                    Assert.AreEqual(runtime.Id, defaultInstance.RuntimeID);
+                    Assert.AreEqual(1, opened.Count(page => page.Value<bool>("created_instance")));
+                    Assert.IsTrue(opened.All(page => page.Value<string>("instance_id") == defaultInstance.Id.ToString("D")));
+                    Assert.AreNotEqual(opened[0].Value<string>("page_id"), opened[1].Value<string>("page_id"));
+                    Assert.IsTrue(opened.All(page => Guid.TryParse(page.Value<string>("group_id"), out _)));
+                    await Task.Delay(300);
+                    Assert.IsFalse(foregroundProcesses.Contains(defaultInstance.ProcessID), "Automatic open activated the browser");
+                    return;
+                }
                 if (embedded)
                 {
                     await VerifyEmbeddedSubmissionAsync(runtime.Id, origin.DirectURL, Call, attempts, submitted);

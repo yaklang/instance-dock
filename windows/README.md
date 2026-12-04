@@ -41,7 +41,7 @@ Windows 原生实现（C# / WPF / .NET Framework 4.7.2），与 macOS 版本（`
 
 1. 首次在「MCP → 浏览器控制 MCP」开启服务，复制并导入完整配置，保留 `Authorization` 请求头。保持开启时，YTray 下次启动会恢复服务和同一配置。
 2. 从新版 YTray 启动或恢复带内置插件 0.2.11 的浏览器实例。普通 HTTP(S) 标签页首次成为活动页时自动接入。直接在任务中说「用 A 实例的百度搜索 yaklang」，Agent 可按实例角标、标题或网址找到页面。外部浏览器可以从插件选择「共享此页」。
-3. `browser_list_instances` 可以查实例角标和插件就绪状态，`browser_list_runtimes` 可以查可启动的浏览器。`browser_open` 传入 `instance_id` 在该实例新开标签页，传入 `runtime_id` 则启动新 Profile。两种调用都等待插件接入目标标签页，然后返回 `page_id`。新实例可用 `use_proxy` 选择 YTray 的预设代理。客户端可为新开实例预留 70 秒的工具超时。
+3. `browser_open` 只传网址即可复用就绪的托管实例，或启动 YTray 配置的默认浏览器。标签页默认在后台打开。指定 `instance_id` 可选择已有实例，传入 `runtime_id` 或 `environment_id` 可新建独立实例。首次用 `group_name` 创建任务标签组，后续传入同一个 `instance_id` 和 `group_id`。调用返回就绪标签页的 `page_id`。显式新建实例时可用 `use_proxy` 选择 YTray 的预设代理。客户端可为新开实例预留 70 秒的工具超时。
 4. `browser_focus` 可显示已接入的标签页。节点操作在可见目标页显示短时红框，`browser_observe` 的 `feedback` 会返回可见红框的颜色和位置。同一标签页刷新或同源跳转后，继续使用原页面 ID，先用 `browser_observe` 取得新快照。跨源跳转或页面操作打开新标签页时，可在插件里接入新页面。插件的「停止共享」可暂停当前标签页的控制。
 
 YTray 通过已注册的 Native Messaging Host 与扩展连接。工具按浏览器实例和标签页路由，节点引用绑定到当前主文档和快照。当前活动标签页的节点操作会显示短时红框。关闭浏览器控制开关会结束共享并撤销 MCP 配置。
