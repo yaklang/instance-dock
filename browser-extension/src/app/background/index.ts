@@ -67,7 +67,7 @@ import { handleRecordingRequest } from './handlers/recording';
 import { handleTransformRequest } from './handlers/transform';
 import { resolveHandoff } from '@/features/handoff/service';
 import { initializeManagedMITMIngress } from '@/features/proxy/mitm-ingress';
-import { bindManagedBrowserUse, browserUseShareStatus, initializeBrowserUse, revokeBrowserUseShare, shareBrowserUseTab } from '@/features/browser-use/service';
+import { bindManagedBrowserUse, browserUseShareStatus, initializeBrowserUse, revokeBrowserUseShare, setBrowserUseObserver, shareBrowserUseTab, startBrowserUseSelection } from '@/features/browser-use/service';
 
 function originOf(url: string): string {
   const parsed = new URL(url);
@@ -136,6 +136,8 @@ async function handleRequest(request: ExtensionRequest, sender: Browser.runtime.
   switch (request.action) {
     case 'browser-use.share.status':
     case 'browser-use.share.start':
+    case 'browser-use.observer.set':
+    case 'browser-use.selection.start':
     case 'browser-use.share.stop': {
       const popupUrl = browser.runtime.getURL('/popup.html');
       if (sender.url !== popupUrl || sender.frameId && sender.frameId !== 0) {
@@ -144,7 +146,9 @@ async function handleRequest(request: ExtensionRequest, sender: Browser.runtime.
       const { tabId } = request.payload;
       if (request.action === 'browser-use.share.start') return ok(await shareBrowserUseTab(tabId, request.payload.url));
       if (request.action === 'browser-use.share.stop') return ok(await revokeBrowserUseShare(tabId));
-      return ok(browserUseShareStatus(tabId));
+      if (request.action === 'browser-use.observer.set') return ok(await setBrowserUseObserver(tabId, request.payload.enabled));
+      if (request.action === 'browser-use.selection.start') return ok(await startBrowserUseSelection(tabId));
+      return ok(await browserUseShareStatus(tabId));
     }
     case 'state.get': {
       await currentActiveGrant();

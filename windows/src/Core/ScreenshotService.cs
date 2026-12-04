@@ -166,6 +166,49 @@ namespace YTray.Core
             throw new YTrayException(YTrayError.ScreenshotFailed, lastError);
         }
 
+        internal static async Task<string> CaptureBrowserUsePreviewAsync(int debugPort, JObject target, CancellationToken cancellation)
+        {
+            if (!Guid.TryParseExact(target.Value<string>("target_id"), "N", out _)
+                || !BrowserUse.BrowserUseTools.TryPageUrl(target.Value<string>("url"), out _))
+                throw new BrowserUse.BrowserUseException("preview_unavailable", "找不到目标标签页。");
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            using var browser = new BrowserDevTools();
+            var token = deadline.Token;
+            try
+            {
+                await browser.ConnectAsync(debugPort, token);
+                var id = new JObject { ["targetId"] = target["target_id"]!.DeepClone() };
+                var info = (await browser.SendAsync("Target.getTargetInfo", id, token))["targetInfo"];
+                if ((string?)info?["type"] != "page" || (string?)info?["url"] != target.Value<string>("url"))
+                    throw new BrowserUse.BrowserUseException("preview_stale", "目标标签页已更新。");
+                id["flatten"] = true;
+                var attachment = await browser.SendAsync("Target.attachToTarget", id, token);
+                var session = attachment.Value<string>("sessionId") ?? throw new IOException("无法连接预览目标。");
+                var layout = await browser.SendAsync("Page.getLayoutMetrics", new JObject(), token, session);
+                var viewport = layout["cssVisualViewport"];
+                var width = (double?)viewport?["clientWidth"] ?? 0;
+                var height = (double?)viewport?["clientHeight"] ?? 0;
+                if (width <= 0 || height <= 0) throw new IOException("目前没有可预览的网页画面。");
+                var image = await browser.SendAsync("Page.captureScreenshot", new JObject
+                {
+                    ["format"] = "jpeg", ["quality"] = 50, ["fromSurface"] = true, ["captureBeyondViewport"] = false,
+                    ["clip"] = new JObject
+                    {
+                        ["x"] = (double?)viewport?["pageX"] ?? 0, ["y"] = (double?)viewport?["pageY"] ?? 0,
+                        ["width"] = width, ["height"] = height, ["scale"] = Math.Min(1, Math.Min(720 / width, 960 / height)),
+                    },
+                }, token, session);
+                var data = image.Value<string>("data");
+                if (string.IsNullOrEmpty(data) || data!.Length > 384_000) throw new IOException("预览图片不可用。");
+                return "data:image/jpeg;base64," + data;
+            }
+            catch (Exception error) when (error is IOException or DevToolsCommandException or OperationCanceledException or System.Net.WebSockets.WebSocketException)
+            {
+                throw new BrowserUse.BrowserUseException("preview_unavailable", "目标标签页当前无法生成预览。", inner: error);
+            }
+        }
+
         internal static async Task<JObject> ReadEnvironmentAsync(int debugPort)
         {
             var targets = await PageTargetsAsync(debugPort) ?? throw new IOException("无法读取浏览器标签页。");

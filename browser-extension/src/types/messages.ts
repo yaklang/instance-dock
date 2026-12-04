@@ -73,6 +73,8 @@ export interface BrowserUseShareStatus {
   shared: boolean;
   managed: boolean;
   paused: boolean;
+  observing: boolean;
+  canSelect: boolean;
 }
 
 export interface ExtensionRequestMap {
@@ -146,6 +148,8 @@ export interface ExtensionRequestMap {
   'browser-use.share.status': { input: { tabId: number }; output: BrowserUseShareStatus };
   'browser-use.share.start': { input: { tabId: number; url: string }; output: BrowserUseShareStatus };
   'browser-use.share.stop': { input: { tabId: number }; output: BrowserUseShareStatus };
+  'browser-use.observer.set': { input: { tabId: number; enabled: boolean }; output: BrowserUseShareStatus };
+  'browser-use.selection.start': { input: { tabId: number }; output: { started: boolean } };
   'context.invoke': { input: { path: string; args: unknown[]; tabId?: number; frameId?: number; documentId?: string; timeoutMs?: number }; output: PageEvalResult };
   'context.eval': { input: PageEvalRequest; output: PageEvalResult };
   'panel.update': { input: {

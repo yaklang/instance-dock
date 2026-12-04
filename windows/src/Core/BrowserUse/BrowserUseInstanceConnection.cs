@@ -28,6 +28,7 @@ namespace YTray.Core.BrowserUse
 
         internal Guid Id { get; }
         internal bool IsConnected => _ready && !_closed;
+        internal bool SupportsOpenOptions { get; }
 
         internal BrowserUseInstanceConnection(NamedPipeServerStream pipe, JObject hello, BrowserUseEnrollment? enrollment)
         {
@@ -37,6 +38,7 @@ namespace YTray.Core.BrowserUse
                 || enrollment?.Accepts(id, BrowserUseSession.ReadString(hello, "managed_ticket", 44)) != true)
                 throw new InvalidDataException("This browser instance was not enrolled by YTray.");
             Id = id;
+            SupportsOpenOptions = hello["open_options"]?.Type == JTokenType.Boolean && hello.Value<bool>("open_options");
         }
 
         internal async Task SendReadyAsync(CancellationToken cancellation)
@@ -72,8 +74,15 @@ namespace YTray.Core.BrowserUse
             }
         }
 
-        internal async Task<(string RequestId, string PageId)> OpenAsync(Uri url, CancellationToken cancellation)
+        internal async Task<(string RequestId, string PageId)> OpenAsync(Uri url, CancellationToken cancellation,
+            bool background = true, string? groupName = null, string? groupId = null)
         {
+            if ((background || groupName != null || groupId != null) && !SupportsOpenOptions)
+                throw new BrowserUseException("extension_update_required", "Update the browser extension to open background tabs or use tab groups.", Id);
+            var options = new JObject { ["url"] = url.AbsoluteUri };
+            if (SupportsOpenOptions) options["background"] = background;
+            if (groupName != null) options["group_name"] = groupName;
+            if (groupId != null) options["group_id"] = groupId;
             var pending = new PendingOpen(url);
             lock (_gate)
             {
@@ -91,8 +100,8 @@ namespace YTray.Core.BrowserUse
                 await BrowserUseWire.WriteAsync(_pipe, new JObject
                 {
                     ["type"] = "request", ["id"] = pending.Id, ["method"] = "open",
-                    ["params"] = new JObject { ["url"] = url.AbsoluteUri },
-                }, deadline.Token).ConfigureAwait(false);
+                    ["params"] = options,
+                }, CancellationToken.None).ConfigureAwait(false);
                 var response = await pending.Reply.Task.ConfigureAwait(false);
                 if (response["error"] is JObject error)
                     throw new BrowserUseException((string?)error["code"] ?? "open_failed",

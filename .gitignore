@@ -47,7 +47,10 @@ project.lock.json
 # ZCode CLI workspace
 .zcode/
 ytray-design-review/
-ytray-design-concepts/
+/ytray-design-concepts/*
+!/ytray-design-concepts/production-dark-v1/
+/ytray-design-concepts/production-dark-v1/*
+!/ytray-design-concepts/production-dark-v1/*.png
 
 windows/.dependencies/
 windows/development/FodyWeavers.xsd

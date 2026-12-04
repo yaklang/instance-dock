@@ -19,7 +19,7 @@ interface SharedDocument {
   url: string;
 }
 
-async function collectDocumentContext(input: { options: PageContextOptions; captureId: string; shared?: SharedDocument }) {
+async function collectDocumentContext(input: { options: PageContextOptions; captureId: string; shared?: SharedDocument; selectionId?: string }) {
   if (input.shared && (location.href !== input.shared.url
     || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== input.shared.id)) return;
   const MAX_SCANNED_ELEMENTS = 10_000;
@@ -73,7 +73,17 @@ async function collectDocumentContext(input: { options: PageContextOptions; capt
     const labelledBy = element.getAttribute('aria-labelledby');
     const labelledText = labelledBy?.split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' ');
     const labels = 'labels' in element
-      ? Array.from((element as HTMLInputElement).labels || []).map((label) => label.textContent || '').join(' ')
+      ? Array.from((element as HTMLInputElement).labels || []).map((label) => {
+        if (!label.contains(element)) return label.textContent || '';
+        // A wrapping label contributes its prose, not the field's options or current value.
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        range.setEndBefore(element);
+        const before = range.toString();
+        range.selectNodeContents(label);
+        range.setStartAfter(element);
+        return before + ' ' + range.toString();
+      }).join(' ')
       : '';
     return trim(element.getAttribute('aria-label') || labelledText || labels || element.getAttribute('alt')
       || element.getAttribute('title') || element.getAttribute('placeholder') || element.textContent);
@@ -143,6 +153,17 @@ async function collectDocumentContext(input: { options: PageContextOptions; capt
   };
 
   const interactiveSelector = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[contenteditable="true"]';
+  let selected: PageNodeSummary | undefined;
+  if (input.shared && input.selectionId) {
+    const selections = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.selections')) as Map<string, Element> | undefined;
+    const element = selections?.get(input.selectionId);
+    if (element?.isConnected && element.ownerDocument === document && element.matches(interactiveSelector) && !element.closest('[inert]')) {
+      let shadowDepth = 0;
+      for (let root = element.getRootNode(); root instanceof ShadowRoot; root = root.host.getRootNode()) shadowDepth++;
+      selected = register(element, shadowDepth);
+      if (selected?.visible) interactive.push(selected);
+    }
+  }
   const visitRoot = (root: Document | ShadowRoot, shadowDepth: number) => {
     if (root instanceof ShadowRoot && root.host.tagName.toLowerCase() === 'yakit-browser-agent') return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
@@ -157,7 +178,7 @@ async function collectDocumentContext(input: { options: PageContextOptions; capt
       if (input.options.includeDom !== false && element.matches(interactiveSelector)) {
         const summary = register(element, shadowDepth);
         if (summary) {
-          interactive.push(summary);
+          if (summary !== selected) interactive.push(summary);
           const label = String(summary.accessibleName || summary.text || '');
           if (element instanceof HTMLInputElement && element.type === 'password') passwordFieldCount += 1;
           if (/\b(log\s?in|sign\s?in)\b|登录|登入/i.test(label)) hasLoginControl = true;
@@ -420,6 +441,7 @@ async function collectDocumentContext(input: { options: PageContextOptions; capt
     : undefined;
   const bounds = feedbackBox?.isConnected && !feedbackBox.hidden && !document.hidden ? feedbackBox.getBoundingClientRect() : undefined;
   return {
+    selectedNodeId: selected?.visible ? selected.nodeId : undefined,
     feedback: bounds && bounds.width > 0 && bounds.height > 0 ? {
       label: feedbackBox!.textContent || '',
       border_color: getComputedStyle(feedbackBox!).borderTopColor,
@@ -734,20 +756,37 @@ export async function capturePageContext(options: PageContextOptions = {}, input
   return { ...contextWithoutDiff, diff: await contextDiff(contextWithoutDiff) };
 }
 
-function operateRegisteredNode(input: {
+async function operateRegisteredNode(input: {
   captureId: string; nodeId: string; operation: 'inspect' | PageNodeAction | 'scrollPage';
-  value?: string; deltaY?: number; feedback?: boolean; shared?: SharedDocument;
+  value?: string; deltaY?: number; feedback?: boolean; observing?: boolean; shared?: SharedDocument; actionId?: string;
+  inputOptions?: { native?: boolean; mode?: 'replace' | 'insert' };
+  inputPhase?: 'prepare' | 'commit' | 'readback';
+  expectedValue?: string;
 }) {
   const shared = input.shared;
-  if (shared && (location.href !== shared.url
-    || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== shared.id)) {
+  const isSharedDocument = () => !shared || (location.href === shared.url
+    && Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) === shared.id);
+  if (!isSharedDocument()) {
     return { ok: false as const, code: 'stale_document', message: '页面已变化或停止共享，请重新授权当前页面' };
   }
+  if (shared && Reflect.has(globalThis, Symbol.for('com.yaklang.browser.use.picker'))) {
+    return { ok: false as const, code: 'selection_in_progress', message: '请等待用户完成元素框选' };
+  }
+  const rememberTarget = (element: Element) => {
+    if (!shared || !input.actionId) return;
+    const key = Symbol.for('com.yaklang.browser.use.markers');
+    const markers = (Reflect.get(globalThis, key) as Map<string, Element> | undefined) ?? new Map();
+    markers.set(input.actionId, element);
+    if (markers.size > 16) markers.delete(markers.keys().next().value!);
+    Reflect.set(globalThis, key, markers);
+  };
   // executeScript serializes this function. Keep the feedback with the resolved
   // element so a selector lookup cannot draw a box around a different node.
   const feedbackKey = Symbol.for('com.yaklang.browser.context.action-feedback.v1');
   const feedbackBoxKey = Symbol.for('com.yaklang.browser.use.feedback-box.v1');
   let feedbackVisible = false;
+  let backgroundUrl: string | undefined;
+  let dispatchedAt: number | undefined;
   const showFeedback = (element: Element, label: string) => {
     if (!input.feedback || document.hidden) return;
     const previous = Reflect.get(globalThis, feedbackKey);
@@ -782,7 +821,7 @@ function operateRegisteredNode(input: {
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', clear);
       window.removeEventListener('pagehide', clear);
-      if (shared) window.removeEventListener('blur', clear);
+      if (shared && !input.observing) window.removeEventListener('blur', clear);
       box.remove();
       host?.remove();
       if (Reflect.get(globalThis, feedbackKey) === clear) Reflect.deleteProperty(globalThis, feedbackKey);
@@ -812,7 +851,7 @@ function operateRegisteredNode(input: {
     if (shared) Reflect.set(globalThis, feedbackBoxKey, box);
     document.addEventListener('visibilitychange', clear);
     window.addEventListener('pagehide', clear);
-    if (shared) window.addEventListener('blur', clear);
+    if (shared && !input.observing) window.addEventListener('blur', clear);
     timer = window.setTimeout(clear, 2_200);
     draw();
     feedbackVisible = box.isConnected && !box.hidden;
@@ -825,7 +864,9 @@ function operateRegisteredNode(input: {
   } | undefined;
   if (input.operation === 'scrollPage') {
     window.scrollBy({ top: input.deltaY, behavior: 'instant' });
-    return { ok: true as const, scrollY: window.scrollY };
+    rememberTarget(document.documentElement);
+    if (input.observing) showFeedback(document.documentElement, '滚动');
+    return { ok: true as const, scrollY: window.scrollY, feedbackVisible };
   }
   if (!registry || registry.captureId !== input.captureId) {
     return { ok: false as const, code: 'stale_node', message: '上下文快照已经失效，请重新采集页面上下文' };
@@ -850,63 +891,215 @@ function operateRegisteredNode(input: {
   if (input.operation === 'inspect') return { ok: true as const, node };
   const control = element as HTMLInputElement;
   if (input.operation === 'click') {
-    const style = getComputedStyle(element);
-    const visible = element.getClientRects().length > 0
-      && style.display !== 'none'
-      && style.visibility !== 'hidden'
-      && style.opacity !== '0'
-      && style.pointerEvents !== 'none';
-    if (!visible || control.disabled || element.getAttribute('aria-disabled') === 'true'
-      || (shared && (element.matches(':disabled') || element.closest('[inert]')))) {
+    const isClickable = () => {
+      const style = getComputedStyle(element);
+      return element.getClientRects().length > 0 && style.display !== 'none' && style.visibility !== 'hidden'
+        && style.opacity !== '0' && style.pointerEvents !== 'none' && !control.disabled
+        && element.getAttribute('aria-disabled') !== 'true'
+        && (!shared || (!element.matches(':disabled') && !element.closest('[inert],[aria-busy="true"]')));
+    };
+    if (!isClickable()) {
       return { ok: false as const, code: 'node_not_actionable', message: '页面元素当前不可点击' };
     }
     const click = (element as HTMLElement).click;
     if (typeof click !== 'function') return { ok: false as const, code: 'node_not_actionable', message: '页面元素不支持原生 click 操作' };
-    if (shared && input.feedback) element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+    if (shared) element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
     showFeedback(element, '点击');
-    globalThis.setTimeout(() => {
-      if (!element.isConnected || (shared && (location.href !== shared.url
-        || Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.grant.v1')) !== shared.id))) return;
-      click.call(element);
-    }, 0);
+    if (shared) {
+      // Feedback is optional. A tab switch must not cancel an authorized click.
+      if (feedbackVisible && input.observing) await new Promise<void>((resolve) => setTimeout(resolve, 180));
+      if (!element.isConnected || !isSharedDocument()) {
+        return { ok: false as const, code: 'stale_document', message: '目标已变化，请重新观察后操作' };
+      }
+      if (!isClickable()) return { ok: false as const, code: 'node_not_actionable', message: '页面元素当前不可点击' };
+      const bounds = element.getBoundingClientRect();
+      const left = Math.max(0, bounds.left);
+      const right = Math.min(innerWidth, bounds.right);
+      const top = Math.max(0, bounds.top);
+      const bottom = Math.min(innerHeight, bounds.bottom);
+      const x = (left + right) / 2;
+      const y = (top + bottom) / 2;
+      const receivesPoint = (target: Element, x: number, y: number) => {
+        let hit = target.ownerDocument.elementFromPoint(x, y);
+        while (hit?.shadowRoot) {
+          const child = hit.shadowRoot.elementFromPoint(x, y);
+          if (!child || child === hit) break;
+          hit = child;
+        }
+        while (hit) {
+          if (hit === target) return true;
+          const root = hit.getRootNode();
+          hit = hit.assignedSlot ?? hit.parentElement ?? ('host' in root ? (root as ShadowRoot).host : null);
+        }
+        return false;
+      };
+      const targetReceivesClick = () => {
+        if (right <= left || bottom <= top || !receivesPoint(element, x, y)) return false;
+        let frameWindow: Window = window;
+        let clientX = x;
+        let clientY = y;
+        while (frameWindow !== frameWindow.top) {
+          const frame = frameWindow.frameElement as HTMLElement | null;
+          if (!frame?.offsetWidth || !frame.offsetHeight) return false;
+          const rect = frame.getBoundingClientRect();
+          clientX = rect.left + (frame.clientLeft + clientX) * rect.width / frame.offsetWidth;
+          clientY = rect.top + (frame.clientTop + clientY) * rect.height / frame.offsetHeight;
+          if (!receivesPoint(frame, clientX, clientY)) return false;
+          frameWindow = frameWindow.parent;
+        }
+        return true;
+      };
+      if (!targetReceivesClick()) {
+        return { ok: false as const, code: 'node_obscured', message: '目标被弹窗遮挡或超出可点击区域' };
+      }
+      rememberTarget(element);
+      const pointer = {
+        bubbles: true, cancelable: true, composed: true, button: 0,
+        clientX: x, clientY: y,
+        pointerType: 'mouse', pointerId: 1, isPrimary: true,
+      };
+      dispatchedAt = Date.now();
+      const mouseEvents = element.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+      if (mouseEvents) element.dispatchEvent(new MouseEvent('mousedown', { ...pointer, buttons: 1 }));
+      if (element.isConnected) {
+        element.dispatchEvent(new PointerEvent('pointerup', pointer));
+        if (mouseEvents) element.dispatchEvent(new MouseEvent('mouseup', pointer));
+      }
+      if (!element.isConnected || !isSharedDocument() || !targetReceivesClick()) return { ok: true as const, node, feedbackVisible, dispatchedAt };
+      const anchor = element.closest('a[href]');
+      const target = anchor?.getAttribute('target') ?? document.querySelector('base[target]')?.getAttribute('target');
+      if (anchor instanceof HTMLAnchorElement && target?.toLowerCase() === '_blank' && !anchor.hasAttribute('download')) {
+        // An Event runs click handlers and honors preventDefault without activating the link's
+        // built-in foreground navigation. The extension opens the destination in the background.
+        if (element.dispatchEvent(new Event('click', { bubbles: true, cancelable: true, composed: true }))) {
+          backgroundUrl = anchor.href;
+        }
+      } else {
+        click.call(element);
+      }
+    } else {
+      globalThis.setTimeout(() => {
+        if (element.isConnected && isSharedDocument()) click.call(element);
+      }, 0);
+    }
   } else if (input.operation === 'focus') {
     if (!(element instanceof HTMLElement)) return { ok: false as const, code: 'node_not_actionable', message: '页面元素不支持聚焦' };
     element.focus({ preventScroll: true });
     showFeedback(element, '聚焦');
   } else if (input.operation === 'scroll') {
-    element.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    element.scrollIntoView({ behavior: shared ? 'instant' : 'smooth', block: 'center', inline: 'nearest' });
     showFeedback(element, '滚动到元素');
+    rememberTarget(element);
   } else if (input.operation === 'setValue') {
     if (typeof input.value !== 'string') return { ok: false as const, code: 'invalid_node_action', message: 'setValue 缺少 value' };
     if (shared && (control.readOnly || element.matches(':disabled') || element.getAttribute('aria-disabled') === 'true'
       || element.closest('[inert]') || !element.getClientRects().length || getComputedStyle(element).visibility !== 'visible')) {
       return { ok: false as const, code: 'node_not_actionable', message: '页面元素当前不可编辑' };
     }
+    const textControl = element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement;
+    const formControl = textControl || element instanceof HTMLSelectElement;
+    const richText = element instanceof HTMLElement && element.isContentEditable;
+    const inputError = () => ({ ok: false as const, code: 'input_rejected', message: '网页未保留所填内容，或字段校验未通过' });
+    const normalize = (text: string) => richText ? text.replace(/[\r\n]/g, '') : text;
+    if (input.inputPhase === 'commit') {
+      if (textControl) element.blur();
+      return { ok: true as const, node, feedbackVisible };
+    }
+    if (input.inputPhase === 'readback') {
+      const value = formControl ? element.value : element.textContent || '';
+      if (input.expectedValue === undefined || normalize(value) !== normalize(input.expectedValue)
+        || (formControl && !element.validity.valid) || element.getAttribute('aria-invalid') === 'true') return inputError();
+      showFeedback(element, '输入');
+      rememberTarget(element);
+      return { ok: true as const, node, feedbackVisible };
+    }
+    const composing = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.composing'));
+    if (shared && composing instanceof Element && (element.contains(composing) || composing.contains(element))) {
+      return { ok: false as const, code: 'input_composition_active', message: '该字段正在使用输入法组字，请等待用户完成输入' };
+    }
+    if (textControl && element instanceof HTMLInputElement && element.type === 'file') {
+      return { ok: false as const, code: 'node_not_actionable', message: '不能通过 setValue 写入文件输入框' };
+    }
+    const value = element instanceof HTMLTextAreaElement ? input.value.replace(/\r\n?/g, '\n') : input.value;
+    if (input.inputOptions && (richText || input.inputOptions.native || input.inputOptions.mode === 'insert')) {
+      if (!richText && (!textControl || element.selectionStart === null)) {
+        return { ok: false as const, code: 'native_input_unavailable', message: '该控件不支持原生文本编辑，请使用普通表单输入' };
+      }
+      if (input.inputPhase !== 'prepare') return { ok: true as const, node, nativeInput: true as const, feedbackVisible };
+      if (!(element instanceof HTMLElement)) return inputError();
+      element.focus({ preventScroll: true });
+      let active = document.activeElement;
+      while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+      if (active !== element || !element.isConnected || !isSharedDocument()) {
+        return { ok: false as const, code: 'stale_document', message: '目标输入框已变化，请重新观察' };
+      }
+
+      let expected = value;
+      if (textControl) {
+        if (input.inputOptions.mode === 'insert') {
+          expected = element.value.slice(0, element.selectionStart!) + value + element.value.slice(element.selectionEnd!);
+        } else {
+          element.select();
+        }
+        if (element.maxLength >= 0 && expected.length > element.maxLength) return inputError();
+      } else {
+        const selection = window.getSelection();
+        if (!selection) return inputError();
+        const caret = selection.rangeCount ? selection.getRangeAt(0) : undefined;
+        if (input.inputOptions.mode === 'insert' && caret && element.contains(caret.commonAncestorContainer)) {
+          const prefix = document.createRange();
+          prefix.selectNodeContents(element);
+          prefix.setEnd(caret.startContainer, caret.startOffset);
+          const suffix = document.createRange();
+          suffix.selectNodeContents(element);
+          suffix.setStart(caret.endContainer, caret.endOffset);
+          expected = prefix.toString() + value + suffix.toString();
+        } else {
+          selection.selectAllChildren(element);
+          if (input.inputOptions.mode === 'insert') {
+            selection.collapseToEnd();
+            expected = (element.textContent || '') + value;
+          }
+        }
+      }
+      return { ok: true as const, node, expectedValue: expected, feedbackVisible };
+    }
+    if (input.inputOptions) {
+      if (textControl && element.maxLength >= 0 && value.length > element.maxLength) return inputError();
+      const accepted = element.dispatchEvent(new InputEvent('beforeinput', {
+        bubbles: true, cancelable: true, composed: true, inputType: 'insertReplacementText', data: value,
+      }));
+      if (!accepted) return inputError();
+      if (!element.isConnected || !isSharedDocument()) {
+        return { ok: false as const, code: 'stale_document', message: '目标输入框已变化，请重新观察' };
+      }
+    }
     if (element instanceof HTMLInputElement) {
-      if (element.type === 'file') return { ok: false as const, code: 'node_not_actionable', message: '不能通过 setValue 写入文件输入框' };
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-      setter?.call(element, input.value);
+      setter?.call(element, value);
     } else if (element instanceof HTMLTextAreaElement) {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-      setter?.call(element, input.value);
+      setter?.call(element, value);
     } else if (element instanceof HTMLSelectElement) {
       const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
-      setter?.call(element, input.value);
-    } else if (element instanceof HTMLElement && element.isContentEditable) {
-      element.textContent = input.value;
+      setter?.call(element, value);
+    } else if (richText) {
+      element.textContent = value;
     } else {
       return { ok: false as const, code: 'node_not_actionable', message: '页面元素不支持 setValue' };
     }
     if (shared && input.feedback) element.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
-    showFeedback(element, '输入');
-    element.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: input.value }));
+    element.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value }));
     element.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    if (input.inputOptions) return { ok: true as const, node, expectedValue: value, feedbackVisible };
+    showFeedback(element, '输入');
+    rememberTarget(element);
   }
-  return { ok: true as const, node, feedbackVisible };
+  return { ok: true as const, node, feedbackVisible, backgroundUrl, dispatchedAt };
 }
 
 type PageWorld = 'MAIN' | 'ISOLATED';
-const feedbackTargets = new Map<number, { target: BrowserTarget; world: PageWorld }>();
+const feedbackTargets = new Map<number, { target: BrowserTarget; world: PageWorld; observing: boolean }>();
 
 export async function clearActionFeedback(target: BrowserTarget, world: PageWorld): Promise<void> {
   await browser.scripting.executeScript({
@@ -928,7 +1121,7 @@ export function initializePageActionFeedback(): void {
   });
   browser.windows.onFocusChanged.addListener((windowId) => {
     for (const [id, previous] of feedbackTargets) {
-      if (id === windowId || previous.world !== 'ISOLATED') continue;
+      if (id === windowId || previous.world !== 'ISOLATED' || previous.observing) continue;
       feedbackTargets.delete(id);
       void clearActionFeedback(previous.target, previous.world);
     }
@@ -939,11 +1132,15 @@ export function initializePageActionFeedback(): void {
   });
 }
 
-async function trackActionFeedback(target: BrowserTarget, world: PageWorld): Promise<boolean> {
+async function trackActionFeedback(target: BrowserTarget, world: PageWorld, observing = false): Promise<boolean> {
   const tab = await browser.tabs.get(target.tabId);
-  if (!tab.active || (world === 'ISOLATED' && !(await browser.windows.get(tab.windowId)).focused)) return false;
+  if (!tab.active) return false;
+  if (world === 'ISOLATED') {
+    const window = await browser.windows.get(tab.windowId);
+    if (window.state === 'minimized' || (!observing && !window.focused)) return false;
+  }
   const previous = feedbackTargets.get(tab.windowId);
-  feedbackTargets.set(tab.windowId, { target, world });
+  feedbackTargets.set(tab.windowId, { target, world, observing });
   if (previous && (previous.world !== world || previous.target.documentId !== target.documentId
     || previous.target.tabId !== target.tabId || previous.target.frameId !== target.frameId)) {
     void clearActionFeedback(previous.target, previous.world);
@@ -1010,6 +1207,7 @@ export async function setSharedPageGrant(target: BrowserTarget, shared: SharedDo
       const key = Symbol.for('com.yaklang.browser.use.grant.v1');
       if (enabled) {
         if (location.href !== shared.url) return false;
+        if (window !== window.top && globalThis.origin !== new URL(shared.url).origin) return false;
         if (Reflect.get(globalThis, key) === shared.id) return true;
         Reflect.set(globalThis, key, shared.id);
       } else if (Reflect.get(globalThis, key) === shared.id) {
@@ -1020,6 +1218,42 @@ export async function setSharedPageGrant(target: BrowserTarget, shared: SharedDo
         return false;
       }
       Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.context.registry.v1'));
+      Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.markers'));
+      Reflect.deleteProperty(globalThis, Symbol.for('com.yaklang.browser.use.selections'));
+      const compositionKey = Symbol.for('com.yaklang.browser.use.composing');
+      const cleanupKey = Symbol.for('com.yaklang.browser.use.composing.cleanup');
+      const cleanupComposition = Reflect.get(globalThis, cleanupKey);
+      if (typeof cleanupComposition === 'function') cleanupComposition();
+      if (enabled) {
+        const onStart = (event: CompositionEvent) => {
+          if (event.isTrusted) Reflect.set(globalThis, compositionKey, event.composedPath()[0]);
+        };
+        const onEnd = (event: CompositionEvent) => {
+          if (event.isTrusted) Reflect.deleteProperty(globalThis, compositionKey);
+        };
+        const onFocusOut = (event: FocusEvent) => {
+          if (event.isTrusted && event.composedPath()[0] === Reflect.get(globalThis, compositionKey))
+            Reflect.deleteProperty(globalThis, compositionKey);
+        };
+        const onInput = (event: InputEvent) => {
+          if (event.isTrusted && !event.isComposing && event.composedPath()[0] === Reflect.get(globalThis, compositionKey))
+            Reflect.deleteProperty(globalThis, compositionKey);
+        };
+        window.addEventListener('compositionstart', onStart, true);
+        window.addEventListener('compositionend', onEnd, true);
+        window.addEventListener('focusout', onFocusOut, true);
+        window.addEventListener('input', onInput, true);
+        Reflect.set(globalThis, cleanupKey, () => {
+          window.removeEventListener('compositionstart', onStart, true);
+          window.removeEventListener('compositionend', onEnd, true);
+          window.removeEventListener('focusout', onFocusOut, true);
+          window.removeEventListener('input', onInput, true);
+          Reflect.deleteProperty(globalThis, compositionKey);
+          Reflect.deleteProperty(globalThis, cleanupKey);
+        });
+      }
+      const cancelPicker = Reflect.get(globalThis, Symbol.for('com.yaklang.browser.use.picker'));
+      if (typeof cancelPicker === 'function') cancelPicker();
       return true;
     },
     args: [shared, enabled],
@@ -1027,15 +1261,15 @@ export async function setSharedPageGrant(target: BrowserTarget, shared: SharedDo
   return injection?.result === true;
 }
 
-export async function observeSharedPage(target: BrowserTarget, shared: SharedDocument, captureId: string) {
+export async function observeSharedPage(target: BrowserTarget, shared: SharedDocument, captureId: string, selectionId?: string) {
   const [injection] = await browser.scripting.executeScript({
     target: scriptingTarget(target),
     world: 'ISOLATED',
     func: collectDocumentContext,
-    args: [{ options: { includeDom: true }, captureId, shared }],
+    args: [{ options: { includeDom: true }, captureId, shared, selectionId }],
   });
   if (!injection?.result) throw new ExtensionError('stale_document', '页面已变化或停止共享，请重新授权当前页面');
-  const { document, feedback, visibility } = injection.result;
+  const { document, feedback, visibility, selectedNodeId } = injection.result;
   const controls = document.interactive.filter((node) => node.visible);
   const nodes = controls.slice(0, 160).map((node) => ({
     node_id: node.nodeId,
@@ -1045,6 +1279,8 @@ export async function observeSharedPage(target: BrowserTarget, shared: SharedDoc
     ...(node.disabled ? { disabled: true } : {}),
     ...(node.checked !== undefined ? { checked: node.checked } : {}),
   }));
+  const selectedNode = selectionId && nodes.find((node) => node.node_id === selectedNodeId);
+  if (selectionId && !selectedNode) throw new ExtensionError('stale_selection', '所选元素已变化或不可见，请重新框选');
   return {
     capture_id: captureId,
     title: document.title,
@@ -1053,6 +1289,7 @@ export async function observeSharedPage(target: BrowserTarget, shared: SharedDoc
     feedback,
     visibility,
     nodes,
+    ...(selectedNode ? { selection_id: selectionId, selected_node: selectedNode } : {}),
     truncated: document.bodyTextTruncated || document.bodyText.length > 5_000
       || controls.length > nodes.length || document.limitsReached.length > 0,
   };
@@ -1061,25 +1298,87 @@ export async function observeSharedPage(target: BrowserTarget, shared: SharedDoc
 export async function actOnSharedPage(
   target: BrowserTarget,
   shared: SharedDocument,
-  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string }
+  action: { captureId: string; nodeId: string; operation: PageNodeAction; value?: string;
+    inputOptions?: { native?: boolean; mode?: 'replace' | 'insert' } }
     | { operation: 'scrollPage'; deltaY: number },
+  observing = false,
+  actionId?: string,
+  beforeClick?: () => Promise<void>,
 ) {
   const input = 'captureId' in action ? action : { ...action, captureId: '', nodeId: '' };
-  const feedback = 'captureId' in action && await trackActionFeedback(target, 'ISOLATED').catch(() => false);
-  const [injection] = await browser.scripting.executeScript({
-    target: scriptingTarget(target),
-    world: 'ISOLATED',
-    func: operateRegisteredNode,
-    args: [{ ...input, shared, feedback }],
-  });
-  const result = injection?.result;
-  if (!result?.ok) throw new ExtensionError(result?.code || 'target_unavailable', result?.message || '页面操作状态未知，请先重新观察');
-  if (action.operation === 'scrollPage') return { status: 'applied', scroll_y: result.scrollY };
+  const feedback = ('captureId' in action || observing) && await trackActionFeedback(target, 'ISOLATED', observing).catch(() => false);
+  const operate = async (inputPhase?: 'prepare' | 'commit' | 'readback', expectedValue?: string) => {
+    const [injection] = await browser.scripting.executeScript({
+      target: scriptingTarget(target),
+      world: 'ISOLATED',
+      func: operateRegisteredNode,
+      args: [{ ...input, shared, feedback, observing, actionId, inputPhase, expectedValue }],
+    }).catch(() => {
+      throw new ExtensionError('action_unconfirmed', '页面操作结果未确认，请重新观察再决定是否继续');
+    });
+    const result = injection?.result;
+    if (!result?.ok) throw new ExtensionError(result?.code || 'target_unavailable', result?.message || '页面操作状态未知，请先重新观察');
+    return result;
+  };
+  let result;
+  const deadline = performance.now() + 1_500;
+  while (true) {
+    try {
+      await beforeClick?.();
+      result = await operate();
+      break;
+    } catch (error) {
+      if (action.operation !== 'click' || !(error instanceof ExtensionError)
+        || !['node_obscured', 'node_not_actionable'].includes(error.code) || performance.now() >= deadline) throw error;
+      await new Promise<void>((resolve) => setTimeout(resolve, 80));
+    }
+  }
+  let inputMethod: 'script' | 'native' | undefined;
+  if ('nativeInput' in result && result.nativeInput) {
+    const debuggee = { tabId: target.tabId };
+    try {
+      await browser.debugger.attach(debuggee, '1.3');
+    } catch {
+      throw new ExtensionError('native_input_unavailable', '当前标签页无法建立原生输入会话');
+    }
+    try {
+      const prepared = await operate('prepare');
+      const frame = await browser.webNavigation.getFrame({ tabId: target.tabId, frameId: target.frameId });
+      if (frame?.documentId !== target.documentId || frame?.url !== shared.url || prepared.expectedValue === undefined) {
+        throw new ExtensionError('stale_document', '目标输入框已变化，请重新观察');
+      }
+      try {
+        await browser.debugger.sendCommand(debuggee, 'Input.insertText', { text: 'value' in action ? action.value : '' });
+      } catch {
+        throw new ExtensionError('action_unconfirmed', '原生输入结果未确认，请重新观察');
+      }
+      await operate('commit');
+      await new Promise<void>((resolve) => setTimeout(resolve, 120));
+      result = await operate('readback', prepared.expectedValue);
+      inputMethod = 'native';
+    } finally {
+      await browser.debugger.detach(debuggee).catch(() => undefined);
+    }
+  } else if (result.expectedValue !== undefined) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    result = await operate('readback', result.expectedValue);
+    inputMethod = 'script';
+  }
+  if (action.operation === 'scrollPage') {
+    return {
+      status: 'applied', scroll_y: result.scrollY, feedback_visible: result.feedbackVisible === true,
+      backgroundUrl: undefined, dispatchedAt: undefined, preview_ready: Boolean(actionId),
+    };
+  }
   return {
     status: action.operation === 'click' || action.operation === 'scroll' ? 'dispatched' : 'applied',
     node_id: action.nodeId,
     label: result.node?.accessibleName || result.node?.text || result.node?.selectorHint || '',
     feedback_visible: result.feedbackVisible === true,
+    backgroundUrl: result.backgroundUrl,
+    dispatchedAt: result.dispatchedAt,
+    preview_ready: Boolean(actionId),
+    ...(inputMethod ? { input_method: inputMethod, value_checked: true } : {}),
   };
 }
 

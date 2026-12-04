@@ -3,11 +3,16 @@ import { actOnSharedPage, clearActionFeedback, observeSharedPage, setSharedPageG
 import { getState } from '@/platform/storage/state';
 import { ExtensionError, errorCode } from '@/shared/errors';
 import { assertBrowserAccessPolicy, getEnterprisePolicy } from '@/platform/policy/managed';
+import { groupBrowserUseTab, resolveBrowserUseGroup, type BrowserUseGroup } from './tab-groups';
+import { isWorkflowReference, pickWorkflowElement, readWorkflowPage } from './workflow';
+import { actionFrameId, beginActionEvidence, clearActionEvidence, discardActionEvidence, markActionDispatched, requestExpectation, verifyActionEvidence } from './action-evidence';
+import { listSharedFrames, resolveSharedFrame, type SharedDocument } from './frame-capture';
 
 declare const __YTRAY_BROWSER_PORT__: number;
 const NATIVE_HOST = 'com.yaklang.ytray_browser_use' + (__YTRAY_BROWSER_PORT__ === 51374 ? '' : `.test_${__YTRAY_BROWSER_PORT__}`);
 const ENROLLMENT_KEY = 'session.ytray-browser-use.v1';
 const MANUAL_TABS_KEY = 'session.ytray-browser-use-manual-tabs.v1';
+const OBSERVER_KEY = 'session.ytray-browser-use-observer';
 const RETRY_ALARM = 'ytray-browser-use-reconnect';
 const instanceId = crypto.randomUUID();
 type NativePort = ReturnType<typeof browser.runtime.connectNative>;
@@ -18,16 +23,17 @@ interface ManagedBrowser {
   ticket: string;
 }
 
-interface PageDocument {
-  id: string;
-  url: string;
-  target: { tabId: number; frameId: number; documentId: string };
-}
+type PageDocument = SharedDocument;
 
 interface SharedPage {
   tabId: number;
   document: PageDocument;
   managed?: ManagedBrowser;
+  group?: BrowserUseGroup;
+  workflow?: boolean;
+  actionEvidence?: boolean;
+  frameCapture?: boolean;
+  capture?: { id: string; document: PageDocument };
   pageId?: string;
   port?: NativePort;
   connected: boolean;
@@ -53,10 +59,17 @@ function shareChanged(tabId: number): void {
   void browser.runtime.sendMessage({ action: 'browser-use.share.changed', payload: { tabId } }).catch(() => undefined);
 }
 
+async function clearFrameCapture(page: SharedPage): Promise<void> {
+  const document = page.capture?.document;
+  page.capture = undefined;
+  if (document?.target.frameId) await setSharedPageGrant(document.target, document, false).catch(() => undefined);
+}
+
 async function stopSharing(page: SharedPage): Promise<void> {
   const { tabId } = page;
   if (sharedPages.get(tabId) === page) {
     sharedPages.delete(tabId);
+    clearActionEvidence(tabId);
     shareChanged(tabId);
   }
   const port = page.port;
@@ -64,16 +77,53 @@ async function stopSharing(page: SharedPage): Promise<void> {
   page.connected = false;
   const clear = setSharedPageGrant(page.document.target, page.document, false).catch(() => undefined);
   try { port?.disconnect(); } catch { /* already disconnected */ }
-  await clear;
+  await Promise.all([clear, clearFrameCapture(page)]);
 }
 
-export function browserUseShareStatus(tabId: number) {
+async function observerEnabled(): Promise<boolean> {
+  const state = await browser.storage.session?.get(OBSERVER_KEY);
+  return state?.[OBSERVER_KEY] === true;
+}
+
+export async function browserUseShareStatus(tabId: number) {
   return {
     supported: !import.meta.env.FIREFOX,
     shared: sharedPages.get(tabId)?.connected === true,
     managed: managedBrowser !== undefined,
     paused: manualOnlyTabs.has(tabId),
+    observing: await observerEnabled(),
+    canSelect: sharedPages.get(tabId)?.workflow === true && sharedPages.get(tabId)?.connected === true,
   };
+}
+
+export async function startBrowserUseSelection(tabId: number) {
+  const page = sharedPages.get(tabId);
+  if (!page?.connected || !page.workflow) throw new ExtensionError('workflow_unavailable', '请先接入新版 YTray 浏览器控制');
+  const { document, port } = page;
+  const tab = await browser.tabs.get(tabId);
+  requireCurrentPage(page, document);
+  if (!tab.active || tab.url !== document.url) throw new ExtensionError('stale_document', '请切到要框选的网页');
+  assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(document.url).origin });
+  if (!await setSharedPageGrant(document.target, document, true)) throw new ExtensionError('stale_document', '请重新打开网页后框选');
+  requireCurrentPage(page, document);
+  const id = crypto.randomUUID().replaceAll('-', '');
+  void pickWorkflowElement(document, id).then((selection) => {
+    if (!selection || page.port !== port) return;
+    requireCurrentPage(page, document);
+    port?.postMessage({ type: 'element_selected', ...selection });
+  }).catch(() => undefined);
+  return { started: true };
+}
+
+export async function setBrowserUseObserver(tabId: number, enabled: boolean) {
+  await browser.storage.session.set({ [OBSERVER_KEY]: enabled });
+  if (!enabled) {
+    for (const page of sharedPages.values()) {
+      void clearActionFeedback(page.document.target, 'ISOLATED');
+      if (page.capture?.document.target.frameId) void clearActionFeedback(page.capture.document.target, 'ISOLATED');
+    }
+  }
+  return browserUseShareStatus(tabId);
 }
 
 export async function revokeBrowserUseShare(tabId: number) {
@@ -111,7 +161,7 @@ async function tabVisibility(document: PageDocument): Promise<string> {
   return result?.result ?? 'unknown';
 }
 
-async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, openId?: string): Promise<SharedPage> {
+async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, opened?: { id?: string; group?: BrowserUseGroup }): Promise<SharedPage> {
   const { id: tabId, url } = tab;
   if (!tabId || tab.pendingUrl || !canShare(url)) {
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
@@ -121,18 +171,18 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, openId?
     throw new ExtensionError('stale_document', '请等目标网页加载后再试');
   }
   assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(url).origin });
-  if (openingTabs.has(tabId) && !openId) throw new ExtensionError('share_connecting', '正在连接目标标签页');
+  if (openingTabs.has(tabId) && !opened) throw new ExtensionError('share_connecting', '正在连接目标标签页');
   if (managed && (managed !== managedBrowser || manualOnlyTabs.has(tabId))) {
     throw new ExtensionError('page_not_shared', '标签页已停止共享');
   }
   const previous = sharedPages.get(tabId);
   if (previous) {
-    if (previous.connected && !openId) return previous;
+    if (previous.connected && !opened) return previous;
     throw new ExtensionError('share_connecting', '正在连接 YTray');
   }
   const document: PageDocument = { id: crypto.randomUUID(), url, target: { tabId, frameId: 0, documentId: frame.documentId } };
   const page: SharedPage = {
-    tabId, document, managed, connected: false, navigating: false, documentEpoch: 0,
+    tabId, document, managed, group: opened?.group, connected: false, navigating: false, documentEpoch: 0,
   };
   sharedPages.set(tabId, page);
   try {
@@ -160,11 +210,14 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, openId?
         if (message.type === 'rejected') {
           complete(new ExtensionError('browser_not_enrolled', '请从新版 YTray 重新启动此浏览器实例'));
         } else if (message.type === 'ready' && message.version === 1) {
-          if (openId && typeof message.page_id !== 'string') {
+          if (opened && typeof message.page_id !== 'string') {
             complete(new ExtensionError('protocol_mismatch', 'YTray 没有返回目标标签页 ID'));
             return;
           }
           page.pageId = typeof message.page_id === 'string' ? message.page_id : undefined;
+          page.workflow = message.workflow === true;
+          page.actionEvidence = page.workflow && message.action_evidence === true;
+          page.frameCapture = page.actionEvidence && message.frame_capture === true;
           page.connected = true;
           shareChanged(tabId);
           complete();
@@ -177,12 +230,16 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, openId?
           type: 'share',
           version: 1,
           select_tab: true,
+          workflow: true,
+          action_evidence: true,
+          frame_capture: true,
           host_port: __YTRAY_BROWSER_PORT__,
           instance_id: identity && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(identity.instanceId)
             ? identity.instanceId.toLowerCase() : instanceId,
           instance_label: identity?.badge || '',
           ...(managed ? { managed_ticket: managed.ticket } : {}),
-          ...(openId ? { open_id: openId } : {}),
+          ...(opened?.id ? { open_id: opened.id } : {}),
+          ...(opened?.group ? { group_id: opened.group.id, group_name: opened.group.title } : {}),
           url,
           title: (tab.title || '').slice(0, 1_000),
         });
@@ -198,9 +255,49 @@ async function shareTab(tab: Browser.tabs.Tab, managed?: ManagedBrowser, openId?
   }
 }
 
+async function navigateOpenedTab(tabId: number, url: string, checkConnection: () => void, timeout = 16_000): Promise<Browser.tabs.Tab> {
+  const origin = new URL(url).origin;
+  let failed = false;
+  const onError = (event: { tabId: number; frameId: number }) => {
+    if (event.tabId === tabId && event.frameId === 0) failed = true;
+  };
+  browser.webNavigation.onErrorOccurred.addListener(onError);
+  try {
+    await browser.tabs.update(tabId, { url });
+    const deadline = performance.now() + timeout;
+    do {
+      checkConnection();
+      if (failed) throw new ExtensionError('navigation_failed', '目标标签页加载失败，请检查该浏览器实例的网络和页面');
+      const current = await browser.tabs.get(tabId);
+      if (!current.pendingUrl && canShare(current.url)) {
+        const frame = await browser.webNavigation.getFrame({ tabId, frameId: 0 });
+        if (frame?.url === current.url && frame.documentId && (!frame.documentLifecycle || frame.documentLifecycle === 'active')) {
+          const currentOrigin = new URL(current.url).origin;
+          if (currentOrigin !== origin) {
+            throw new ExtensionError('origin_changed', `目标标签页跳转到了 ${currentOrigin}。请在该页确认共享后再继续`);
+          }
+          checkConnection();
+          return current;
+        }
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 120));
+    } while (performance.now() < deadline);
+    throw new ExtensionError('navigation_timeout', '目标标签页未在规定时间内就绪，请检查该浏览器实例的页面');
+  } finally {
+    browser.webNavigation.onErrorOccurred.removeListener(onError);
+  }
+}
+
 async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: string, input: unknown) {
-  const url = (input as { url?: unknown } | undefined)?.url;
+  const { url, background, group_id: groupId, group_name: groupName } = (input ?? {}) as Record<string, unknown>;
   if (typeof url !== 'string' || !canShare(url)) throw new ExtensionError('invalid_arguments', '请使用无凭据的 HTTP(S) 地址');
+  if ((background !== undefined && typeof background !== 'boolean')
+    || (groupId !== undefined && typeof groupId !== 'string')
+    || (groupName !== undefined && (typeof groupName !== 'string' || !groupName.trim() || groupName.length > 80 || /[\u0000-\u001f\u007f]/.test(groupName)))
+    || (groupId !== undefined && groupName !== undefined)) {
+    throw new ExtensionError('invalid_arguments', '请指定后台打开方式、标签组名称或已有标签组 ID');
+  }
+  const groupTitle = typeof groupName === 'string' ? groupName.trim() : '';
   const origin = new URL(url).origin;
   const policy = (await getEnterprisePolicy()).policy;
   assertBrowserAccessPolicy(policy, { origin });
@@ -209,51 +306,40 @@ async function openManagedTab(managed: ManagedBrowser, port: NativePort, id: str
   };
   requireConnection();
   // Reserve the exact tab before navigation so automatic enrollment cannot claim it first.
+  const existingGroup = typeof groupId === 'string' ? await resolveBrowserUseGroup(groupId, managed.instanceId) : undefined;
   const windows = (await browser.windows.getAll({ windowTypes: ['normal'] })).filter((window) => !window.incognito);
-  const targetWindow = windows.find((window) => window.focused) ?? windows[0];
+  const targetWindow = existingGroup
+    ? windows.find((window) => window.id === existingGroup.windowId)
+    : windows.find((window) => window.focused) ?? windows[0];
+  if (existingGroup && !targetWindow) throw new ExtensionError('group_unavailable', '标签组所在窗口已关闭');
   requireConnection();
   const tab = targetWindow?.id !== undefined
-    ? await browser.tabs.create({ windowId: targetWindow.id, url: 'about:blank', active: true })
-    : (await browser.windows.create({ url: 'about:blank', type: 'normal', incognito: false }))?.tabs?.[0];
+    ? await browser.tabs.create({ windowId: targetWindow.id, url: 'about:blank', active: background === false })
+    : (await browser.windows.create({ url: 'about:blank', type: 'normal', incognito: false, focused: false }))?.tabs?.[0];
   if (!tab?.id || tab.incognito) throw new ExtensionError('target_unavailable', '无法在普通浏览器窗口中打开标签页');
   const tabId = tab.id;
   openingTabs.add(tabId);
-  let navigationFailed = false;
-  const onError = (event: { tabId: number; frameId: number }) => {
-    if (event.tabId === tabId && event.frameId === 0) navigationFailed = true;
-  };
-  browser.webNavigation.onErrorOccurred.addListener(onError);
+  let navigating = false;
   try {
     requireConnection();
-    await browser.tabs.update(tabId, { url });
-    const deadline = performance.now() + 16_000;
-    do {
-      requireConnection();
-      if (navigationFailed) throw new ExtensionError('navigation_failed', '目标标签页加载失败，请检查该浏览器实例的网络和页面');
-      const current = await browser.tabs.get(tabId);
-      if (!current.pendingUrl && canShare(current.url)) {
-        const frame = await browser.webNavigation.getFrame({ tabId, frameId: 0 });
-        if (frame?.url === current.url && frame.documentId && (!frame.documentLifecycle || frame.documentLifecycle === 'active')) {
-          if (new URL(current.url).origin !== origin) {
-            throw new ExtensionError('origin_changed', `目标标签页跳转到了 ${new URL(current.url).origin}。请在该页确认共享后再继续`);
-          }
-          requireConnection();
-          const page = await shareTab(current, managed, id);
-          requireConnection();
-          if (!page.connected || !page.pageId) throw new ExtensionError('target_unavailable', '目标标签页已关闭或停止共享');
-          return { page_id: page.pageId };
-        }
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 120));
-    } while (performance.now() < deadline);
-    throw new ExtensionError('navigation_timeout', '目标标签页未在规定时间内就绪，请检查该浏览器实例的页面');
+    const group = existingGroup || groupTitle
+      ? await groupBrowserUseTab(tabId, tab.windowId, managed.instanceId, groupTitle, existingGroup)
+      : undefined;
+    requireConnection();
+    navigating = true;
+    const current = await navigateOpenedTab(tabId, url, requireConnection);
+    requireConnection();
+    const page = await shareTab(current, managed, { id, group });
+    requireConnection();
+    if (!page.connected || !page.pageId) throw new ExtensionError('target_unavailable', '目标标签页已关闭或停止共享');
+    return { page_id: page.pageId };
   } catch (error) {
     // A failed explicit open must not accidentally enroll a redirected or unverified document.
-    if (openingTabs.has(tabId)) pauseAutomaticAccess(tabId);
+    if (!navigating) await browser.tabs.remove(tabId).catch(() => undefined);
+    else if (openingTabs.has(tabId)) pauseAutomaticAccess(tabId);
     throw error;
   } finally {
     openingTabs.delete(tabId);
-    browser.webNavigation.onErrorOccurred.removeListener(onError);
   }
 }
 
@@ -299,7 +385,7 @@ function connectManagedInstance(managed: ManagedBrowser): void {
     }
   });
   try {
-    port.postMessage({ type: 'instance', version: 1, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
+    port.postMessage({ type: 'instance', version: 1, open_options: true, host_port: __YTRAY_BROWSER_PORT__, instance_id: managed.instanceId, managed_ticket: managed.ticket });
   } catch (error) {
     disconnect();
     port.disconnect();
@@ -314,13 +400,88 @@ function requireCurrentPage(page: SharedPage, document: PageDocument): void {
   }
 }
 
+async function capturedDocument(page: SharedPage, top: PageDocument, captureId?: string): Promise<PageDocument> {
+  const capture = page.capture;
+  if (!capture || (captureId !== undefined && capture.id !== captureId)) {
+    throw new ExtensionError('stale_node', '请使用当前文档最新的观察结果');
+  }
+  const target = capture.document;
+  if (target !== await resolveSharedFrame(top, target.target.frameId, target) || capture !== page.capture) {
+    throw new ExtensionError('stale_node', '目标文档已更新，请重新观察');
+  }
+  requireCurrentPage(page, top);
+  return target;
+}
+
+async function openClickedLink(page: SharedPage, document: PageDocument, url: string) {
+  if (!canShare(url)) throw new ExtensionError('invalid_url', '后台打开链接需要无凭据的 HTTP(S) 地址');
+  assertBrowserAccessPolicy((await getEnterprisePolicy()).policy, { origin: new URL(url).origin });
+  const source = await browser.tabs.get(page.tabId);
+  requireCurrentPage(page, document);
+  if (!page.managed) {
+    await browser.tabs.create({ windowId: source.windowId, url, active: false });
+    return {};
+  }
+  const tab = await browser.tabs.create({ windowId: source.windowId, url: 'about:blank', active: false });
+  if (!tab.id) throw new ExtensionError('target_unavailable', '无法打开链接');
+  const tabId = tab.id;
+  openingTabs.add(tabId);
+  try {
+    if (page.group && source.groupId === page.group.chromeId) {
+      await browser.tabs.group({ tabIds: [tabId], groupId: source.groupId }).catch(() => undefined);
+    }
+    const current = await navigateOpenedTab(tabId, url, () => requireCurrentPage(page, document), 4_000);
+    const target = await shareTab(current, page.managed, { group: page.group });
+    return { opened_page_id: target.pageId };
+  } catch (error) {
+    pauseAutomaticAccess(tabId);
+    throw error;
+  } finally {
+    openingTabs.delete(tabId);
+  }
+}
+
+async function revealPage(page: SharedPage, document: PageDocument): Promise<void> {
+  const tab = await browser.tabs.get(page.tabId);
+  const window = await browser.windows.get(tab.windowId);
+  requireCurrentPage(page, document);
+  if (!tab.active) await browser.tabs.update(page.tabId, { active: true });
+  requireCurrentPage(page, document);
+  if (window.state === 'minimized') await browser.windows.update(tab.windowId, { state: 'normal' });
+  if (!window.focused) await browser.windows.update(tab.windowId, { focused: true });
+}
+
+async function pagePresentation(page: SharedPage, document: PageDocument) {
+  const deadline = performance.now() + 3_000;
+  while (true) {
+    const visibility = await tabVisibility(document);
+    const tab = await browser.tabs.get(page.tabId);
+    requireCurrentPage(page, document);
+    if (!tab.active) throw new ExtensionError('tab_not_active', '目标标签页已失去选中状态');
+    if (visibility === 'visible' || performance.now() >= deadline) return { status: 'activated', visibility };
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    requireCurrentPage(page, document);
+  }
+}
+
+async function startActionEvidence(page: SharedPage, top: PageDocument, target: PageDocument, id: string, collect: boolean) {
+  const snapshot = await readWorkflowPage(target, { kind: 'snapshot' });
+  requireCurrentPage(page, top);
+  if (typeof snapshot.text !== 'string' || typeof snapshot.controls !== 'string') {
+    throw new ExtensionError('stale_document', '无法记录动作前的页面状态');
+  }
+  beginActionEvidence(id, target.target, { url: target.url, text: snapshot.text, controls: snapshot.controls }, collect);
+}
+
 async function answerRequest(page: SharedPage, port: NativePort, id: string, method: unknown, input: unknown): Promise<void> {
   let response: object;
+  let evidenceId: string | undefined;
   try {
     const document = page.document;
     requireCurrentPage(page, document);
     const params = input as Record<string, unknown> | undefined;
     if (!params || typeof params !== 'object' || Array.isArray(params)) throw new ExtensionError('invalid_arguments', '工具参数必须为对象');
+    const actionId = page.workflow && page.managed && isWorkflowReference(params.action_id) ? params.action_id : undefined;
     let result;
     const frame = await browser.webNavigation.getFrame({ tabId: page.tabId, frameId: 0 });
     if (frame?.documentId !== document.target.documentId || frame.url !== document.url) {
@@ -339,63 +500,130 @@ async function answerRequest(page: SharedPage, port: NativePort, id: string, met
       requireCurrentPage(page, document);
       result = { status: 'selected' };
     } else if (method === 'focus' || method === 'presentation') {
-      if (method === 'focus') {
-        const tab = await browser.tabs.get(page.tabId);
-        const window = await browser.windows.get(tab.windowId);
-        requireCurrentPage(page, document);
-        if (!tab.active) await browser.tabs.update(page.tabId, { active: true });
-        requireCurrentPage(page, document);
-        if (window.state === 'minimized') await browser.windows.update(tab.windowId, { state: 'normal' });
-        if (!window.focused) await browser.windows.update(tab.windowId, { focused: true });
+      if (method === 'focus') await revealPage(page, document);
+      result = await pagePresentation(page, document);
+    } else if (method === 'preview_state' && actionId) {
+      const preview = await readWorkflowPage(document, { kind: 'preview', actionId });
+      const target = (await browser.debugger.getTargets()).find((target) => target.type === 'page' && target.tabId === page.tabId);
+      if (!target || target.url !== document.url || !('bounds' in preview)) {
+        throw new ExtensionError('preview_unavailable', '目标标签页当前无法预览');
       }
-      // Observe Chromium's rendering state without activating the window again.
-      // The service worker can observe even while the document is throttled.
-      let visibility = await tabVisibility(document);
-      const deadline = performance.now() + 3_000;
-      while (visibility !== 'visible' && performance.now() < deadline) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 100));
-        requireCurrentPage(page, document);
-        visibility = await tabVisibility(document);
-      }
-      const tab = await browser.tabs.get(page.tabId);
       requireCurrentPage(page, document);
-      if (!tab.active) throw new ExtensionError('tab_not_active', '目标标签页已失去选中状态');
-      result = { status: 'activated', visibility };
-    } else if (method === 'observe' && typeof params.capture_id === 'string') {
-      if (!await setSharedPageGrant(document.target, document, true)) {
+      result = { ...preview, target_id: target.id, url: document.url };
+    } else if (page.workflow && method === 'verify'
+      && ((typeof params.expected_text === 'string' && params.expected_text.trim() && params.expected_text.length <= 300)
+        || (typeof params.expected_url === 'string' && canShare(params.expected_url)))) {
+      const text = typeof params.expected_text === 'string' ? params.expected_text : undefined;
+      const url = typeof params.expected_url === 'string' ? params.expected_url : undefined;
+      if (page.actionEvidence) {
+        const request = requestExpectation(params.expected_request);
+        if (!isWorkflowReference(params.action_id) || Boolean(text) === Boolean(url)
+          || (params.expected_request !== undefined && !request)) {
+          throw new ExtensionError('invalid_arguments', '请提供动作 ID、一个页面结果和有效的请求条件');
+        }
+        const frameId = params.opened_page === true ? 0 : actionFrameId(params.action_id, page.tabId);
+        const target = await resolveSharedFrame(document, frameId, page.capture?.document);
+        requireCurrentPage(page, document);
+        try {
+          if (!await setSharedPageGrant(target.target, target, true)) throw new ExtensionError('stale_document', '网页已变化，请重新观察');
+          const after = await readWorkflowPage(target, { kind: 'snapshot' });
+          if (typeof after.text !== 'string' || typeof after.controls !== 'string') throw new ExtensionError('stale_document', '无法核对动作后的页面状态');
+          result = verifyActionEvidence(params.action_id, page.tabId, { url: target.url, text: after.text, controls: after.controls },
+            { text, url, requireReadback: params.require_readback === true }, request, params.opened_page === true);
+        } finally {
+          if (frameId !== 0 && page.capture?.document !== target) {
+            await setSharedPageGrant(target.target, target, false).catch(() => undefined);
+          }
+        }
+      } else {
+        if (!await setSharedPageGrant(document.target, document, true)) throw new ExtensionError('stale_document', '网页已变化，请重新观察');
+        result = await readWorkflowPage(document, { kind: 'verify', expectedText: text, expectedUrl: url });
+      }
+      requireCurrentPage(page, document);
+    } else if ((method === 'observe' || (page.workflow && method === 'observe_selection' && isWorkflowReference(params.selection_id)))
+      && typeof params.capture_id === 'string') {
+      const frameId = method === 'observe' && page.frameCapture ? params.frame_id ?? 0 : 0;
+      if (typeof frameId !== 'number' || !Number.isSafeInteger(frameId) || frameId < 0) {
+        throw new ExtensionError('invalid_arguments', '请使用观察结果中的 frame_id');
+      }
+      const target = await resolveSharedFrame(document, frameId, page.capture?.document);
+      if (page.capture?.document !== target) await clearFrameCapture(page);
+      requireCurrentPage(page, document);
+      if (!await setSharedPageGrant(target.target, target, true)) {
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
-      requireCurrentPage(page, document);
+      const capture = { id: params.capture_id, document: target };
+      page.capture = capture;
       try {
-        result = await observeSharedPage(document.target, document, params.capture_id);
+        const observation = await observeSharedPage(
+          target.target, target, capture.id,
+          method === 'observe_selection' ? params.selection_id as string : undefined,
+        );
+        const frames = page.frameCapture && frameId === 0 ? (await listSharedFrames(document)).slice(0, 24).map((frame) => ({
+          frame_id: frame.frameId, parent_frame_id: frame.parentFrameId, url: frame.url.slice(0, 8_192),
+        })) : undefined;
+        requireCurrentPage(page, document);
+        if (page.capture !== capture) throw new ExtensionError('stale_document', '嵌入页面已更新，请重新观察');
+        result = page.frameCapture ? { ...observation, frame_id: frameId, ...(frames ? { frames } : {}) } : observation;
+      } catch (error) {
+        if (page.capture === capture) await clearFrameCapture(page);
+        throw error;
       } finally {
-        if (sharedPages.get(page.tabId) !== page || page.navigating || page.document !== document) {
-          await setSharedPageGrant(document.target, document, false).catch(() => undefined);
+        if (sharedPages.get(page.tabId) !== page || page.navigating || page.document !== document || (frameId !== 0 && page.capture !== capture)) {
+          await setSharedPageGrant(target.target, target, false).catch(() => undefined);
         }
       }
       requireCurrentPage(page, document);
     } else if (method === 'scroll' && typeof params.delta_y === 'number' && Number.isInteger(params.delta_y)
       && Math.abs(params.delta_y) <= 5_000 && params.delta_y !== 0) {
-      if (!await setSharedPageGrant(document.target, document, true)) {
+      const target = page.frameCapture ? await capturedDocument(page, document) : document;
+      if (!await setSharedPageGrant(target.target, target, true)) {
         throw new ExtensionError('stale_document', '网页已更新，请重新观察');
       }
       requireCurrentPage(page, document);
-      result = await actOnSharedPage(document.target, document, { operation: 'scrollPage', deltaY: params.delta_y });
+      const observing = await observerEnabled();
+      requireCurrentPage(page, document);
+      if (page.actionEvidence && isWorkflowReference(params.action_id)) {
+        evidenceId = params.action_id;
+        await startActionEvidence(page, document, target, evidenceId, false);
+      }
+      const { backgroundUrl: _, dispatchedAt: __, ...action } = await actOnSharedPage(
+        target.target, target, { operation: 'scrollPage', deltaY: params.delta_y }, observing, target.target.frameId === 0 ? actionId : undefined,
+      );
+      result = action;
     } else if ((method === 'click' || method === 'type' || method === 'scroll')
       && typeof params.capture_id === 'string' && typeof params.node_id === 'string'
       && (method !== 'type' || (typeof params.text === 'string' && params.text.length <= 8_000))) {
-      result = await actOnSharedPage(document.target, document, {
+      const observing = await observerEnabled();
+      const target = await capturedDocument(page, document, params.capture_id);
+      if (page.actionEvidence && isWorkflowReference(params.action_id)) {
+        evidenceId = params.action_id;
+        if (method !== 'click') await startActionEvidence(page, document, target, evidenceId, method !== 'scroll');
+      }
+      const receiptId = evidenceId;
+      const beforeClick = receiptId && method === 'click'
+        ? () => startActionEvidence(page, document, target, receiptId, true) : undefined;
+      const { backgroundUrl, dispatchedAt, ...action } = await actOnSharedPage(target.target, target, {
         captureId: params.capture_id,
         nodeId: params.node_id,
         operation: method === 'type' ? 'setValue' : method,
         value: method === 'type' ? params.text as string : undefined,
-      });
+        ...(page.actionEvidence && method === 'type' ? {
+          inputOptions: {
+            native: params.input_method === 'native',
+            mode: params.mode === 'insert' ? 'insert' as const : 'replace' as const,
+          },
+        } : {}),
+      }, observing, target.target.frameId === 0 ? actionId : undefined, beforeClick);
+      if (receiptId && dispatchedAt !== undefined) markActionDispatched(receiptId, dispatchedAt);
+      result = backgroundUrl ? { ...action, ...await openClickedLink(page, document, backgroundUrl) } : action;
     } else {
       throw new ExtensionError('invalid_arguments', '页面操作或参数无效');
     }
     response = { type: 'response', id, result };
   } catch (error) {
     const code = errorCode(error);
+    if (evidenceId && code !== 'action_unconfirmed') discardActionEvidence(evidenceId);
     response = { type: 'response', id, error: { code, message: error instanceof Error ? error.message : String(error) } };
   }
   if (page.port === port) {
@@ -471,6 +699,7 @@ function pauseAutomaticAccess(tabId: number): void {
 function navigationStarted(page: SharedPage): void {
   page.navigating = true;
   page.documentEpoch += 1;
+  void clearFrameCapture(page);
   const document = page.document;
   void setSharedPageGrant(document.target, document, false).catch(() => undefined);
 }
@@ -541,12 +770,22 @@ export function initializeBrowserUse(): void {
   });
   browser.webNavigation.onBeforeNavigate.addListener(({ tabId, frameId }) => {
     const page = sharedPages.get(tabId);
-    if (!page || frameId !== 0) return;
+    if (!page) return;
+    if (frameId !== 0) {
+      if (page.capture?.document.target.frameId === frameId) void clearFrameCapture(page);
+      return;
+    }
     if (page.managed) navigationStarted(page); else void stopSharing(page);
   });
   const committed = ({ tabId, frameId, url, documentId }: { tabId: number; frameId: number; url: string; documentId?: string }) => {
-    if (frameId !== 0) return;
     const page = sharedPages.get(tabId);
+    if (frameId !== 0) {
+      const capture = page?.capture?.document;
+      if (page && capture?.target.frameId === frameId && (capture.target.documentId !== documentId || capture.url !== url)) {
+        void clearFrameCapture(page);
+      }
+      return;
+    }
     if (page) navigationCommitted(page, url, documentId);
     else scheduleManagedTabs();
   };

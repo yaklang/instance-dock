@@ -84,6 +84,8 @@ namespace YTray.Tests
             Assert.IsTrue(ExtensionInstaller.ShouldInstallBundledVersion("0.2.2", null));
             Assert.IsTrue(ExtensionInstaller.ShouldInstallBundledVersion("0.2.2", ""));
             Assert.IsTrue(ExtensionInstaller.ShouldInstallBundledVersion("0.2.10", "0.2.2"));
+            Assert.IsTrue(ExtensionInstaller.ShouldInstallBundledVersion("0.2.23", "0.2.22.1"));
+            Assert.IsTrue(ExtensionInstaller.ShouldInstallBundledVersion("0.2.23", "0.2.22.2"));
             Assert.IsFalse(ExtensionInstaller.ShouldInstallBundledVersion("0.2.2", "0.2.2"));
             Assert.IsFalse(ExtensionInstaller.ShouldInstallBundledVersion("0.2.2", "0.2.10"));
             Assert.IsFalse(ExtensionInstaller.ShouldInstallBundledVersion(null, "0.2.2"));

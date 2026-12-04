@@ -33,7 +33,7 @@ namespace YTray.Core
 
         internal bool IsConnected => !_token.IsCancellationRequested && _initialPage.Task.Status == TaskStatus.RanToCompletion;
 
-        internal async Task StartAsync(int port)
+        internal async Task StartAsync(int port, Func<Task>? openInitialPage = null)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_token);
             deadline.CancelAfter(TimeSpan.FromSeconds(10));
@@ -47,6 +47,7 @@ namespace YTray.Core
                 ["filter"] = new JArray(new JObject { ["type"] = "page" }, new JObject { ["exclude"] = true })
             }, deadline.Token).ConfigureAwait(false);
             using var cancel = deadline.Token.Register(() => _initialPage.TrySetCanceled());
+            if (openInitialPage != null) await openInitialPage().ConfigureAwait(false);
             await _initialPage.Task.ConfigureAwait(false);
         }
 
