@@ -240,7 +240,11 @@ bash linux/packaging/build-rpm.sh
 APPIMAGETOOL=/path/to/appimagetool bash linux/packaging/build-appimage.sh
 ```
 
-AppImage 只打包 YTray 自身；目标系统需要 X11/Wayland 客户端库、字体与桌面 portal。
+deb / rpm / AppImage 都会内置当前源码构建的 Yakit Browser Agent，安装到 `usr/share/ytray/BundledExtension`。打包需要 Node.js 22 和 `browser-extension/package.json` 指定的 pnpm；`YTRAY_SKIP_EXTENSION_BUNDLE=1` 可显式构建不含插件的包。AppImage 只打包 YTray 自身；目标系统需要 X11/Wayland 客户端库、字体与桌面 portal。
+
+Linux 首次启动会把内置插件安装到 `Plugins/yakit-browser-agent/<version>`，并按 ZIP 的 SHA-256 在包升级后刷新。插件页支持导入已解压目录或 ZIP、启用/停用和移除。启动实例时写入 profile 的 `extensions.pinned_extensions`，并在 profile 的 `NativeMessagingHosts/` 注册 `com.yaklang.ytray_engine`，供插件连接本机 Yak 引擎。
+
+Chromium 与 Chrome for Testing 支持 `--load-extension`。Google Chrome 137+ 移除了该开关，且 CDP `Extensions` 域要求 `--remote-debugging-pipe`，与 YTray 暴露的 TCP 调试端口互斥。因此 Google Chrome 137+ 无法加载未打包插件；YTray 会保留浏览器可用并回退到启动页。需要内置插件时使用 Chromium 或 Chrome for Testing。
 
 Linux 的托盘使用 StatusNotifierItem。GNOME 默认不显示 SNI，需要安装 AppIndicator 扩展；没有托盘时主窗口仍然可用。
 

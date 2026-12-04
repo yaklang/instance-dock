@@ -5,10 +5,18 @@ on:
     branches: [main]
     paths:
       - "linux/**"
+      - "browser-extension/**"
+      - "script/prepare-yakit-browser-agent.mjs"
+      - "script/prepare-yakit-browser-agent.sh"
+      - "VERSION"
       - ".github/workflows/linux.yml"
   pull_request:
     paths:
       - "linux/**"
+      - "browser-extension/**"
+      - "script/prepare-yakit-browser-agent.mjs"
+      - "script/prepare-yakit-browser-agent.sh"
+      - "VERSION"
       - ".github/workflows/linux.yml"
   workflow_dispatch:
 
@@ -83,6 +91,19 @@ jobs:
           name: ytray-linux-browser-logs
           path: /tmp/ytray-it-*
           if-no-files-found: ignore
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: browser-extension/pnpm-lock.yaml
+
+      - name: Install extension build dependencies
+        run: pnpm --dir browser-extension install --frozen-lockfile
 
       - name: Build packages
         env:

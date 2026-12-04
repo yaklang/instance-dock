@@ -71,6 +71,15 @@ impl Engine {
         engine.refresh_system_runtimes();
         engine.reconcile_processes();
         engine.normalize_defaults();
+        if let Some(bundle) = crate::bundled::locate() {
+            match crate::bundled::install_into(&mut engine, &bundle, &paths::plugins_dir()) {
+                Ok(Some(version)) => {
+                    crate::logging::info(&format!("已准备内置 Yakit 插件 {version}"));
+                }
+                Ok(None) => {}
+                Err(error) => crate::logging::warn(&format!("内置插件安装失败：{error}")),
+            }
+        }
         engine.save()?;
         Ok(engine)
     }
@@ -326,6 +335,9 @@ impl Engine {
         self.state
             .plugins
             .retain(|existing| existing.path != directory);
+        if manifest.name == crate::extensions::MANAGED_EXTENSION_NAME {
+            crate::bundled::clear_removed(&root);
+        }
         self.state.plugins.push(plugin.clone());
         self.normalize_defaults();
         self.save()?;
@@ -350,11 +362,23 @@ impl Engine {
     }
 
     pub fn remove_plugin(&mut self, id: Uuid) -> Result<()> {
+        let managed = self
+            .state
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .is_some_and(|plugin| {
+                plugin.name == crate::extensions::MANAGED_EXTENSION_NAME
+                    && plugin.path.starts_with(paths::plugins_dir())
+            });
         self.state.plugins.retain(|plugin| plugin.id != id);
         self.state
             .settings
             .plugin_ids
             .retain(|candidate| *candidate != id);
+        if managed {
+            crate::bundled::mark_removed(&paths::plugins_dir());
+        }
         self.save()
     }
 
@@ -609,25 +633,61 @@ impl Engine {
             )));
         }
         let plugins = self.plugins_for(&instance.plugin_ids, instance.mode);
-        let legacy =
-            launcher::legacy_loading_expected(instance.runtime_kind, &instance.runtime_version);
+        let managed_extension_id = plugins
+            .iter()
+            .find(|plugin| plugin.name == crate::extensions::MANAGED_EXTENSION_NAME)
+            .and_then(crate::extensions::chromium_extension_id_for_plugin);
+        // Try the proxy-auth helper through CDP as well; the TCP debug port
+        // usually lacks the Extensions domain, so a failure stays a warning.
+        let proxy_extension =
+            crate::proxy_auth::extension_directory(instance.id, &self.application_directory);
+        if instance.mode != crate::models::LaunchMode::Isolated && proxy_extension.is_dir() {
+            match crate::cdp::ensure_extension_loaded(instance.debug_port, &proxy_extension) {
+                Ok(_) => {}
+                Err(error) => {
+                    crate::logging::warn(&format!(
+                        "代理认证插件 CDP 校验不可用，已保留命令行加载：{error}"
+                    ));
+                }
+            }
+        }
         for plugin in &plugins {
             match crate::cdp::ensure_extension_loaded(instance.debug_port, &plugin.path) {
                 Ok(_) => {}
                 Err(error) => {
-                    if legacy {
-                        // Command-line loading is expected to have handled it.
-                        crate::logging::warn(&format!(
-                            "插件 {} 的 CDP 校验失败，已保留命令行加载：{error}",
-                            plugin.name
-                        ));
-                    } else {
-                        return Err(crate::YTrayError::ExtensionInstallFailed(format!(
-                            "插件 {} 加载失败：{error}",
-                            plugin.name
-                        )));
-                    }
+                    // Extensions CDP requires a debugging pipe; the TCP port
+                    // exposes no such domain. Command-line loading remains the
+                    // effective path for Chromium and Chrome for Testing.
+                    crate::logging::warn(&format!(
+                        "插件 {} 的 CDP 校验不可用，已保留命令行加载：{error}",
+                        plugin.name
+                    ));
                 }
+            }
+        }
+        if let Some(url) = instance.deferred_startup_url.clone() {
+            // Give the proxy-auth extension a moment to register its listener
+            // before the first authenticated request leaves the browser.
+            std::thread::sleep(Duration::from_millis(900));
+            // Branded Chrome 137+ cannot load unpacked extensions from the
+            // command line or the TCP debug port. Do not strand the instance
+            // on the extension bootstrap page in that case.
+            let target = if managed_extension_id
+                .as_deref()
+                .is_some_and(|id| !crate::cdp::extension_present(instance.debug_port, id))
+            {
+                instance.start_url.clone()
+            } else {
+                url
+            };
+            crate::cdp::navigate(instance.debug_port, &target)?;
+            if let Some(record) = self
+                .state
+                .instances
+                .iter_mut()
+                .find(|record| record.id == instance.id)
+            {
+                record.deferred_startup_url = None;
             }
         }
         if let Some((title, url)) =
@@ -645,6 +705,21 @@ impl Engine {
             self.last_title_check.insert(instance.id, Instant::now());
         } else {
             self.refresh_instance_page_state(instance.id, true);
+        }
+        if managed_extension_id.as_deref().is_some_and(|id| {
+            !crate::cdp::extension_present(instance.debug_port, id)
+                && self
+                    .state
+                    .instances
+                    .iter()
+                    .find(|record| record.id == instance.id)
+                    .and_then(|record| record.last_page_url.as_deref())
+                    .is_some_and(|url| url.starts_with("chrome-extension://"))
+        }) {
+            crate::logging::warn(
+                "内置插件未加载，已回退到启动地址；Chrome 137+ 需要 Chromium 或 Chrome for Testing 才能加载未打包插件",
+            );
+            crate::cdp::navigate(instance.debug_port, &instance.start_url)?;
         }
         let _ = self.refresh_thumbnail(instance.id, true);
         self.save()
@@ -1044,6 +1119,7 @@ mod tests {
             dock_badge: badge.into(),
             settings: LaunchSettings::default(),
             plugin_ids: Vec::new(),
+            deferred_startup_url: None,
         }
     }
 

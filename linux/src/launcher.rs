@@ -24,6 +24,7 @@ pub struct LaunchPlan {
     pub log_path: PathBuf,
     pub proxy_auth_directory: Option<PathBuf>,
     pub extension_paths: Vec<PathBuf>,
+    pub deferred_startup_url: Option<String>,
     pub is_new_profile: bool,
 }
 
@@ -136,7 +137,14 @@ pub fn build_arguments(
             .collect()
     };
 
-    if !extension_paths.is_empty() && legacy_loading_expected(runtime_kind, runtime_version) {
+    if !extension_paths.is_empty() {
+        // Chromium and Chrome for Testing still honor command-line extension
+        // loading. Branded Chrome 137+ ignores it; the feature switch below is
+        // a best-effort restore, and CDP `Extensions` requires a debugging
+        // pipe, not the TCP port this app exposes.
+        if !legacy_loading_expected(runtime_kind, runtime_version) {
+            arguments.push("--disable-features=DisableLoadExtensionCommandLineSwitch".to_string());
+        }
         let joined = extension_paths
             .iter()
             .map(|path| path.display().to_string())
@@ -225,6 +233,37 @@ pub fn build_arguments(
         arguments.push(target);
     }
     Ok(arguments)
+}
+
+/// Address a browser should open after deferred startup. Deferred launches (a
+/// proxy-auth extension) start at `about:blank`, load extensions through CDP,
+/// then navigate here.
+#[allow(clippy::too_many_arguments)]
+pub fn intended_start_url(
+    settings: &LaunchSettings,
+    plugins: &[BrowserPlugin],
+    managed_instance_id: Option<Uuid>,
+    badge: Option<&str>,
+    restore_last_session: bool,
+    runtime_kind: BrowserKind,
+    runtime_version: &str,
+    mode: LaunchMode,
+) -> Result<String> {
+    let target = validate_home_url(&settings.home_url)?;
+    if let Some(bootstrap) = managed_bootstrap_url(
+        settings,
+        plugins,
+        managed_instance_id,
+        badge,
+        &target,
+        restore_last_session,
+        runtime_kind,
+        runtime_version,
+        mode,
+    )? {
+        return Ok(bootstrap);
+    }
+    Ok(target)
 }
 
 fn managed_extension_id(plugins: &[BrowserPlugin]) -> Option<String> {
@@ -321,36 +360,91 @@ pub fn collect_extension_paths(
 
 /// Spawn the browser as its own session leader so that stopping YTray does not
 /// kill browsers, and browser process-group signals stay contained.
-/// Chrome stores site permissions in `Default/Preferences`. Merge the
-/// template's choices into an existing file so unrelated preferences survive.
-fn write_template_permissions(profile: &Path, settings: &LaunchSettings) -> Result<()> {
-    if settings.template_name.trim().is_empty() {
-        return Ok(());
-    }
+/// Chrome stores site permissions and toolbar pins in `Default/Preferences`.
+/// Merge the template's choices and the managed extension pins into an
+/// existing file so unrelated preferences survive.
+fn write_profile_preferences(
+    profile: &Path,
+    settings: &LaunchSettings,
+    plugins: &[BrowserPlugin],
+    internal_extension_paths: &[PathBuf],
+    mode: LaunchMode,
+) -> Result<()> {
     let path = profile.join("Default").join("Preferences");
     let mut root: serde_json::Value = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    let value = |allow: bool| if allow { 1 } else { 2 };
-    let permissions = &settings.permissions;
-    let content = serde_json::json!({
-        "notifications": value(permissions.notifications),
-        "geolocation": value(permissions.geolocation),
-        "media_stream_camera": value(permissions.camera),
-        "media_stream_mic": value(permissions.microphone),
-        "clipboard": value(permissions.clipboard),
-    });
     if !root.is_object() {
         root = serde_json::json!({});
     }
     let object = root.as_object_mut().expect("object");
-    object
-        .entry("profile")
-        .or_insert_with(|| serde_json::json!({}))
-        .as_object_mut()
-        .ok_or_else(|| crate::YTrayError::State("Preferences.profile 不是对象".into()))?
-        .insert("default_content_setting_values".into(), content);
+    let mut changed = false;
+    if !settings.template_name.trim().is_empty() {
+        let value = |allow: bool| if allow { 1 } else { 2 };
+        let permissions = &settings.permissions;
+        let content = serde_json::json!({
+            "notifications": value(permissions.notifications),
+            "geolocation": value(permissions.geolocation),
+            "media_stream_camera": value(permissions.camera),
+            "media_stream_mic": value(permissions.microphone),
+            "clipboard": value(permissions.clipboard),
+        });
+        object
+            .entry("profile")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| crate::YTrayError::State("Preferences.profile 不是对象".into()))?
+            .insert("default_content_setting_values".into(), content);
+        changed = true;
+    }
+    if mode != LaunchMode::Isolated {
+        let mut controlled: Vec<(String, bool)> = Vec::new();
+        for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
+            if let Some(id) = crate::extensions::chromium_extension_id_for_plugin(plugin) {
+                controlled.push((id, plugin.pin_to_toolbar == Some(true)));
+            }
+        }
+        for directory in internal_extension_paths {
+            if let Some(id) = crate::extensions::chromium_extension_id_for_directory(directory) {
+                controlled.push((id, false));
+            }
+        }
+        if !controlled.is_empty() {
+            let controlled_ids: Vec<&str> = controlled.iter().map(|(id, _)| id.as_str()).collect();
+            let extensions = object
+                .entry("extensions")
+                .or_insert_with(|| serde_json::json!({}));
+            let extensions = extensions.as_object_mut().ok_or_else(|| {
+                crate::YTrayError::State("Preferences.extensions 不是对象".into())
+            })?;
+            let mut pinned: Vec<String> = extensions
+                .get("pinned_extensions")
+                .and_then(serde_json::Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|id| !controlled_ids.contains(id))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (id, pin) in &controlled {
+                if *pin && !pinned.contains(id) {
+                    pinned.push(id.clone());
+                }
+            }
+            extensions.insert(
+                "pinned_extensions".into(),
+                serde_json::Value::Array(pinned.into_iter().map(Into::into).collect()),
+            );
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ctx(parent.to_path_buf())?;
     }
@@ -478,7 +572,6 @@ pub fn prepare_plan(
         .map(|instance| instance.profile_path.clone())
         .unwrap_or_else(|| new_profile_path(settings, &badge, instance_id));
     fs::create_dir_all(&profile).ctx(profile.clone())?;
-    write_template_permissions(&profile, settings)?;
 
     let port = next_available_port(settings.debug_port)?;
     let endpoint = settings.proxy_endpoint()?;
@@ -501,6 +594,32 @@ pub fn prepare_plan(
     };
 
     let defer_startup = !internal_extension_paths.is_empty();
+    write_profile_preferences(&profile, settings, plugins, &internal_extension_paths, mode)?;
+    if mode != LaunchMode::Isolated {
+        if let Some(extension_id) = managed_extension_id(plugins) {
+            if let Err(error) = crate::browser_host::register(
+                &profile,
+                &paths::launcher_executable(),
+                &extension_id,
+            ) {
+                crate::logging::warn(&format!("注册 Yak 引擎 Native Host 失败：{error}"));
+            }
+        }
+    }
+    let deferred_startup_url = if defer_startup {
+        Some(intended_start_url(
+            settings,
+            plugins,
+            Some(instance_id),
+            Some(&badge),
+            restoring.is_some(),
+            runtime.kind(),
+            &runtime.version,
+            mode,
+        )?)
+    } else {
+        None
+    };
     let arguments = build_arguments(
         settings,
         &profile,
@@ -530,6 +649,7 @@ pub fn prepare_plan(
         log_path,
         proxy_auth_directory,
         extension_paths: collect_extension_paths(plugins, &internal_extension_paths, mode),
+        deferred_startup_url,
         is_new_profile,
     })
 }
@@ -568,6 +688,7 @@ pub fn new_instance_record(
         dock_badge: badge.to_string(),
         settings: settings.clone(),
         plugin_ids: settings.plugin_ids.clone(),
+        deferred_startup_url: plan.deferred_startup_url.clone(),
     }
 }
 
@@ -800,6 +921,126 @@ mod tests {
         assert!(!process_alive(4_000_000_000));
     }
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ytray-launch-{tag}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn keyed_plugin(root: &Path) -> BrowserPlugin {
+        let directory = root.join("plugin");
+        fs::create_dir_all(&directory).unwrap();
+        let key = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"ytray-extension-key",
+        );
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "manifest_version": 3,
+                "name": "Yakit Browser Agent",
+                "version": "0.2.22",
+                "key": key,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        BrowserPlugin::new("Yakit Browser Agent", "0.2.22", directory, 3)
+    }
+
+    #[test]
+    fn preferences_pin_managed_extension() {
+        let root = temp_root("pin");
+        let plugin = keyed_plugin(&root);
+        let profile = root.join("profile");
+        fs::create_dir_all(profile.join("Default")).unwrap();
+        fs::write(
+            profile.join("Default").join("Preferences"),
+            br#"{"extensions":{"pinned_extensions":["keepme"]}}"#,
+        )
+        .unwrap();
+        write_profile_preferences(
+            &profile,
+            &LaunchSettings::default(),
+            std::slice::from_ref(&plugin),
+            &[],
+            LaunchMode::Quick,
+        )
+        .unwrap();
+        let preferences: serde_json::Value =
+            serde_json::from_slice(&fs::read(profile.join("Default").join("Preferences")).unwrap())
+                .unwrap();
+        let pinned: Vec<&str> = preferences["extensions"]["pinned_extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let id = crate::extensions::chromium_extension_id_for_plugin(&plugin).unwrap();
+        assert!(pinned.contains(&"keepme"));
+        assert!(pinned.contains(&id.as_str()));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn plan_registers_native_host_for_managed_extension() {
+        let root = temp_root("nativehost");
+        let plugin = keyed_plugin(&root);
+        let settings = LaunchSettings::default();
+        let plan = prepare_plan(
+            &settings,
+            &runtime("145.0.0"),
+            std::slice::from_ref(&plugin),
+            &root,
+            "A",
+            None,
+            LaunchMode::Quick,
+        )
+        .unwrap();
+        let manifest = plan
+            .profile
+            .join("NativeMessagingHosts")
+            .join(format!("{}.json", crate::browser_host::HOST_NAME));
+        assert!(manifest.is_file());
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let id = crate::extensions::chromium_extension_id_for_plugin(&plugin).unwrap();
+        assert_eq!(
+            value["allowed_origins"][0],
+            format!("chrome-extension://{id}/")
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn proxy_launch_defers_then_navigates_to_home_url() {
+        let root = temp_root("proxy");
+        let settings = LaunchSettings {
+            home_url: "https://example.com/".into(),
+            proxy_server: "http://127.0.0.1:8080".into(),
+            proxy_username: "user".into(),
+            proxy_password: "pass".into(),
+            ..Default::default()
+        };
+        let plan = prepare_plan(
+            &settings,
+            &runtime("145.0.0"),
+            &[],
+            &root,
+            "A",
+            None,
+            LaunchMode::Quick,
+        )
+        .unwrap();
+        assert!(plan.arguments.contains(&"about:blank".to_string()));
+        assert_eq!(
+            plan.deferred_startup_url.as_deref(),
+            Some("https://example.com/")
+        );
+        assert!(plan.proxy_auth_directory.is_some());
+        fs::remove_dir_all(root).ok();
+    }
+
     #[test]
     fn init_record_matches_plan() {
         let plan = LaunchPlan {
@@ -811,6 +1052,7 @@ mod tests {
             log_path: PathBuf::from("/tmp/log"),
             proxy_auth_directory: None,
             extension_paths: vec![],
+            deferred_startup_url: None,
             is_new_profile: true,
         };
         let settings = LaunchSettings::default();

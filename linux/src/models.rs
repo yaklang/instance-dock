@@ -608,6 +608,10 @@ pub struct BrowserInstance {
     pub settings: LaunchSettings,
     #[serde(default)]
     pub plugin_ids: Vec<Uuid>,
+    /// Startup address after a deferred (proxy-auth) launch. Cleared once the
+    /// browser has navigated there.
+    #[serde(default)]
+    pub deferred_startup_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

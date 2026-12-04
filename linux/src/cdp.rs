@@ -218,6 +218,19 @@ pub fn evaluate(page: &Target, expression: &str) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
+/// Navigate the preferred page. Deferred proxy-auth launches use this after
+/// the authentication extension is loaded.
+pub fn navigate(port: u16, url: &str) -> Result<()> {
+    let page = preferred_page(port)?;
+    let address = page
+        .web_socket_debugger_url
+        .as_deref()
+        .ok_or_else(|| YTrayError::DebugPortNotReady("页面缺少调试地址".into()))?;
+    let mut socket = CdpSocket::connect(address)?;
+    socket.call("Page.navigate", json!({ "url": url }))?;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct PageState {
     pub title: String,
@@ -345,6 +358,16 @@ pub fn load_unpacked(port: u16, path: &std::path::Path) -> Result<String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| YTrayError::ExtensionInstallFailed("加载接口没有返回插件 ID".into()))
+}
+
+/// Whether any target belongs to the extension. A loaded extension with a
+/// background service worker exposes a `chrome-extension://<id>/` target even
+/// when the TCP debug port lacks the Extensions CDP domain.
+pub fn extension_present(port: u16, extension_id: &str) -> bool {
+    let prefix = format!("chrome-extension://{extension_id}/");
+    targets(port)
+        .map(|targets| targets.iter().any(|target| target.url.starts_with(&prefix)))
+        .unwrap_or(false)
 }
 
 pub fn installed_extensions(port: u16) -> Result<Vec<Value>> {

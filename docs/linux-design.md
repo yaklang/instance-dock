@@ -10,7 +10,7 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 - 多身份浏览器实例：独立 `--user-data-dir`、独立 HTTP 代理、调试端口自动选择、PID、浏览器版本、停止、截图/缩略图、历史恢复。
 - 本机 MCP 服务：`http://127.0.0.1:19222/mcp`，工具集与 macOS 一致。
-- 插件：安装本地 unpacked 插件或 ZIP，启动时加载并校验；代理认证插件按实例生成。
+- 插件：打包内置企业版 Yakit Browser Agent；首次启动安装并按 SHA-256 升级；支持本地目录/ZIP、启用停用、工具栏固定和 Yak 引擎 Native Messaging；代理认证插件按实例生成。
 - 开机启动：XDG autostart。
 - 应用内更新：检查 OSS `latest.json`，下载 AppImage 并校验 SHA-256 后原子替换；deb/rpm 安装提示用包管理器。
 - 电脑操作（computer use）：同时支持 X11 与 Wayland，运行时探测后端，可显式覆盖。
@@ -19,7 +19,7 @@ Linux 版对齐 macOS / Windows 的核心能力：
 
 - 托管浏览器运行时下载（macOS 的 RuntimeInstaller 镜像）。Linux 只使用系统浏览器、自定义路径与 Chrome for Testing 目录。后续可加同一套 OSS 清单逻辑。
 - 托盘角标图标合成（macOS 用 NSWorkspace 图标叠加字母）。Linux 用窗口标题角标 + Chromium 自动生成主题色。
-- 与 Yakit 扩展的 Native Messaging 注册（需要 Yak 引擎路径与授权流程）。插件本体可安装和加载。
+- 从 OSS 下载浏览器运行时（当前只使用系统浏览器、自定义路径与 Chrome for Testing）。
 
 约束：
 
@@ -38,7 +38,7 @@ Linux 版对齐 macOS / Windows 的核心能力：
 | 启动参数 | `BrowserLauncher.BuildArguments` | 同语义 C# 实现 | 逐项对齐，见 §6 |
 | 调试端口 | 从 1024 起探测可用端口 | 同上 | 同上 |
 | 缩略图 | CDP `Page.captureScreenshot`，12 秒刷新 | 同上 | 同上 |
-| 插件 | 解压到 `Plugins/<name>/<version>`，CDP `Extensions.loadUnpacked` | 同上 | 同上 |
+| 插件 | 解压到 `Plugins/<name>/<version>`；内置包首次启动自动安装；命令行 `--load-extension` 加载 | 命令行加载，`Extensions` CDP 域需 pipe，不作为 TCP 端口路径 | 同上 |
 | 代理认证 | 生成 MV3 `webRequestAuthProvider` 插件 | 同上 | 同上 |
 | MCP | 5 个工具，127.0.0.1:19222 | 同上 | 协议、工具名、参数完全一致 |
 | 开机启动 | SMAppService / LaunchAgent | 注册表 Run + 启动快捷方式 | XDG autostart `.desktop` |
@@ -175,7 +175,7 @@ linux/
 3. 有代理账号时生成 `ProxyAuth/<uuid>` 扩展。
 4. 拼参数，`setsid` 启动，stdout/stderr 重定向到 `Logs/<uuid>.log`。
 5. 轮询 `http://127.0.0.1:<port>/json/version` 最多 10 秒，成功则标记 running。
-6. 有插件时走 CDP `Extensions.loadUnpacked`，chromium/edge 旧版本保留命令行加载。
+6. 有插件时追加 `--load-extension` / `--disable-extensions-except`，随后尝试 CDP `Extensions` 校验；TCP 调试端口通常没有该域，失败只记警告。
 7. 启动失败：终止进程、删除本次 profile（历史恢复除外）、写诊断日志。
 
 ### 6.2 PID 与停止
@@ -207,12 +207,17 @@ linux/
 
 ## 7. 插件
 
-- 安装来源：目录选择、ZIP 选择、`resources/bundled-extension/yakit-browser-agent.zip`（打包时放入）。
+- 安装来源：目录选择、ZIP 选择、`usr/share/ytray/BundledExtension/yakit-browser-agent.zip`（打包时放入）。
 - ZIP 校验：拒绝绝对路径、`..`、符号链接；解压后寻找 `manifest.json`（允许一层嵌套）。
 - 插件记录：`name`、`version`、`path`、`manifest_version`、`enabled`、`pin_to_toolbar`。
 - Chromium 扩展 ID：manifest 有 `key` 时用 base64 解码后的字节做 SHA-256；否则用规范路径字节。取前 16 字节，每字节高/低 4 位映射到 `a`–`p`。
-- 加载：Chrome/Edge 137+ 用 CDP `Extensions.loadUnpacked`（browser 目标），旧版本用命令行；CDP 不可用且版本未知时报错并停止实例，避免“看起来加载了”。
-- 托管插件升级：安装新版本后删除旧版本目录。
+- 加载：Chromium / Chrome for Testing 用 `--load-extension`。CDP `Extensions.loadUnpacked` 只在 `--remote-debugging-pipe` 下可用，与实例调试端口互斥，因此只作为可选校验；失败不终止实例。
+- 插件执行证据：启动后检查 `chrome-extension://<id>/` target；缺失时记录警告，内置插件场景回退到启动页，避免停在 bootstrap 页面。
+- 工具栏固定：启动前把启用且 `pin_to_toolbar` 的扩展 ID 写入 profile `Default/Preferences` 的 `extensions.pinned_extensions`，保留无关条目。
+- Native Messaging：在 profile `NativeMessagingHosts/com.yaklang.ytray_engine.json` 注册当前可执行文件；Chrome 以 `chrome-extension://<id>/` 参数启动，host 只接受 `a`–`p` 的 32 位扩展 ID。
+- Yak 引擎发现与中继：`/tmp/yak-be-<uid>` 下 0700 目录、0600 socket/JSON；校验文件所有者、socket 类型、`SO_PEERCRED` pid/uid；`yak_engine_discover` 返回候选，`yak_engine_open` 原样中继 stdin/stdout。
+- 托管插件升级：内置 ZIP 的 SHA-256 变化时安装新版本并删除旧版本目录；用户“移除”写入 `.yakit-browser-agent.removed` 标记，后续启动不自动恢复，手动重新导入会清除标记。
+- 兼容边界：Google Chrome 137+ 官方移除命令行加载，且 CDP 扩展域要求 pipe；YTray 不伪造加载成功，日志记录回退。
 
 ## 8. MCP 服务
 
@@ -401,4 +406,4 @@ X-GNOME-Autostart-enabled=true
 - GNOME 默认不显示 SNI 托盘，需要 AppIndicator 扩展；应用仍可通过主窗口使用。
 - Wayland 焦点受合成器策略限制；绝对坐标已用 uinput 绝对设备解决。
 - Wayland 文本注入按 US 键位发送，非 US 布局与输入法会改变字符。需要布局感知映射或剪贴板粘贴后才能通用。
-- 托管浏览器下载、Native Messaging 注册、托盘角标图标、多显示器坐标换算为后续增量。
+- 托管浏览器下载、托盘角标图标、多显示器坐标换算为后续增量。

@@ -18,6 +18,7 @@ install -m644 "$PACKAGING_DIR/icons/io.yaklang.ytray-256.png" "$APPDIR/io.yaklan
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 install -m644 "$PACKAGING_DIR/icons/io.yaklang.ytray-256.png" \
   "$APPDIR/usr/share/icons/hicolor/256x256/apps/io.yaklang.ytray.png"
+stage_bundled_extension "$APPDIR"
 ln -sf io.yaklang.ytray.png "$APPDIR/.DirIcon"
 
 cat >"$APPDIR/AppRun" <<'EOF'

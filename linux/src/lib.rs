@@ -4,6 +4,8 @@
 //! handling, desktop control) can be built and tested without a display.
 
 pub mod autostart;
+pub mod browser_host;
+pub mod bundled;
 pub mod cdp;
 pub mod desktop;
 pub mod engine;

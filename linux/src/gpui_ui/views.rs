@@ -20,6 +20,7 @@ pub(crate) enum Field {
     SettingsPort,
     SettingsFlags,
     RuntimePath,
+    PluginPath,
     ProxyServer,
     ProxyRemark,
     ProxyUser,
@@ -2290,19 +2291,12 @@ impl Console {
             .child(div().flex_1().child(self.text_field_box(
                 "plugin-path",
                 &self.settings.plugin_path,
-                Field::RuntimePath,
+                Field::PluginPath,
                 36.,
                 theme,
                 cx,
             )))
-            .child(self.button(
-                "add-plugin",
-                "选择本地插件目录…",
-                true,
-                Action::AddPlugin,
-                theme,
-                cx,
-            ));
+            .child(self.button("add-plugin", "添加插件", true, Action::AddPlugin, theme, cx));
         div()
             .id("plugins-scroll")
             .flex()

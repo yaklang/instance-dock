@@ -44,6 +44,7 @@ cp -a ${STAGE}/. %{buildroot}/
 /usr/bin/ytray
 /usr/share/applications/io.yaklang.ytray.desktop
 /usr/share/metainfo/io.yaklang.ytray.metainfo.xml
+/usr/share/ytray/BundledExtension
 /usr/share/icons/hicolor/256x256/apps/io.yaklang.ytray.png
 /usr/share/icons/hicolor/512x512/apps/io.yaklang.ytray.png
 

@@ -29,6 +29,29 @@ if [[ "$TARGET_DIR" != /* ]]; then
   TARGET_DIR="$PWD/$TARGET_DIR"
 fi
 BIN="$TARGET_DIR/release/ytray"
+EXTENSION_BUNDLE=""
+
+prepare_extension_bundle() {
+  if [[ -n "${YTRAY_EXTENSION_BUNDLE_DIRECTORY:-}" ]]; then
+    EXTENSION_BUNDLE="$YTRAY_EXTENSION_BUNDLE_DIRECTORY"
+  else
+    local output="$OUT_DIR/bundled-extension"
+    if [[ -f "$output/bundled-extension.json" && -f "$output/yakit-browser-agent.zip" ]]; then
+      EXTENSION_BUNDLE="$output"
+    elif [[ "${YTRAY_SKIP_EXTENSION_BUNDLE:-0}" == "1" ]]; then
+      echo "warning: building without the bundled Yakit Browser Agent" >&2
+      return 0
+    else
+      echo "building bundled Yakit Browser Agent"
+      node "$ROOT/script/prepare-yakit-browser-agent.mjs" "$output"
+      EXTENSION_BUNDLE="$output"
+    fi
+  fi
+  if [[ ! -f "$EXTENSION_BUNDLE/bundled-extension.json" || ! -f "$EXTENSION_BUNDLE/yakit-browser-agent.zip" ]]; then
+    echo "missing bundled extension in $EXTENSION_BUNDLE" >&2
+    exit 1
+  fi
+}
 
 build_binary() {
   if [[ "${YTRAY_SKIP_BUILD:-0}" == "1" ]]; then
@@ -42,11 +65,24 @@ build_binary() {
     exit 1
   fi
   echo "binary: $BIN"
+  prepare_extension_bundle
+}
+
+stage_bundled_extension() {
+  local stage="$1"
+  if [[ -z "$EXTENSION_BUNDLE" ]]; then
+    return 0
+  fi
+  install -Dm644 "$EXTENSION_BUNDLE/yakit-browser-agent.zip" \
+    "$stage/usr/share/ytray/BundledExtension/yakit-browser-agent.zip"
+  install -Dm644 "$EXTENSION_BUNDLE/bundled-extension.json" \
+    "$stage/usr/share/ytray/BundledExtension/bundled-extension.json"
 }
 
 stage_common() {
   local stage="$1"
   install -Dm755 "$BIN" "$stage/usr/bin/ytray"
+  stage_bundled_extension "$stage"
   install -Dm644 "$PACKAGING_DIR/io.yaklang.ytray.desktop" \
     "$stage/usr/share/applications/io.yaklang.ytray.desktop"
   install -Dm644 "$PACKAGING_DIR/io.yaklang.ytray.metainfo.xml" \

@@ -45,7 +45,12 @@ fn setup(tag: &str) -> (Arc<Mutex<Engine>>, PathBuf) {
         home_url: "about:blank".into(),
         debug_port: 9400,
         profile_root: Some(directory.join("Profiles")),
-        additional_flags: "--headless=new\n--no-sandbox\n--disable-gpu".into(),
+        additional_flags: {
+            let extra = std::env::var("YTRAY_TEST_EXTRA_FLAGS").unwrap_or_default();
+            format!("--headless=new\n--no-sandbox\n--disable-gpu\n{extra}")
+                .trim()
+                .to_string()
+        },
         ..Default::default()
     };
     (Arc::new(Mutex::new(engine)), directory)
@@ -130,6 +135,111 @@ fn launches_isolated_instance_and_captures() {
     let record = engine.instance(id).expect("history retained");
     assert_eq!(record.status, InstanceStatus::Stopped);
     drop(engine);
+    std::fs::remove_dir_all(directory).ok();
+}
+
+fn write_test_extension(root: &std::path::Path, marker_port: u16) -> PathBuf {
+    let directory = root.join("extension");
+    std::fs::create_dir_all(&directory).unwrap();
+    // The same public key as the bundled extension makes the derived ID stable
+    // and valid for Chromium's manifest parser.
+    let key = concat!(
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1bj9d0jEOY87aT9nk4Ov7svZVnrFPD0dJsS3",
+        "9exzqMIJGMkGmqQ7J4TfFLlAV3Ckm9uszkMyw1oKKM/5ejd662B2uTcolHcSzmEVKLTGLvwUylWE6YJW",
+        "cb3b5G88bzkcQepnNdz3gg3JvMhwPBNMk4qeSAHtX7u6S5zjoX4AyvQg5/qs29zViUTZoPcSEprJidaM",
+        "ilKwGxsJ5VpgtUXCE7JoKgadm/CK4iwJF5yCmKrkCi6xFwrt/qfrLAd6qXae7d5PDztxNyU+KSHX6FUHF",
+        "fvJx9cmeIjIIJiZ35RHV78oT2beATSrU70uxg6in2JMy0z9SnpoV4euJ4Xyh6f/cwIDAQAB"
+    );
+    std::fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "manifest_version": 3,
+            "name": "YTray Probe Extension",
+            "version": "0.2.22",
+            "key": key,
+            "content_scripts": [{
+                "matches": ["<all_urls>"],
+                "js": ["content.js"],
+                "run_at": "document_start"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("content.js"),
+        format!("fetch('http://127.0.0.1:{marker_port}/hit').catch(() => {{}});"),
+    )
+    .unwrap();
+    directory
+}
+
+#[test]
+#[ignore]
+fn loads_extension_and_pins_toolbar() {
+    let (engine, directory) = setup("extension");
+    let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let hit_flag = hit.clone();
+    std::thread::spawn(move || {
+        for request in server.incoming_requests() {
+            if request.url().starts_with("/hit") {
+                hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = request.respond(tiny_http::Response::empty(204));
+            } else {
+                let _ = request.respond(tiny_http::Response::from_string(
+                    "<title>probe</title>probe",
+                ));
+            }
+        }
+    });
+    let extension = write_test_extension(&directory, port);
+    let plugin = ytray_core::models::BrowserPlugin::new(
+        "YTray Probe Extension",
+        "0.2.22",
+        extension.clone(),
+        3,
+    );
+    let extension_id = ytray_core::extensions::chromium_extension_id_for_plugin(&plugin).unwrap();
+    let id = {
+        let mut engine = engine.lock().unwrap();
+        engine.state.plugins = vec![plugin.clone()];
+        engine.state.settings.plugin_ids = vec![plugin.id];
+        engine.state.settings.home_url = format!("http://127.0.0.1:{port}/page");
+        let settings = engine.state.settings.clone();
+        engine
+            .launch(LaunchMode::Quick, &settings, None)
+            .unwrap()
+            .id
+    };
+    engine.lock().unwrap().finish_launch(id).unwrap();
+    let instance = wait_running(&engine, id);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !hit.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "extension content script did not run"
+    );
+
+    let preferences: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(instance.profile_path.join("Default").join("Preferences")).unwrap(),
+    )
+    .unwrap();
+    let pinned: Vec<&str> = preferences["extensions"]["pinned_extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(pinned.contains(&extension_id.as_str()), "pinned={pinned:?}");
+
+    println!("loaded {extension_id} from {}", extension.display());
+
+    engine.lock().unwrap().stop(id).unwrap();
     std::fs::remove_dir_all(directory).ok();
 }
 

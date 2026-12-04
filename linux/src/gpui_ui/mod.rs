@@ -1922,6 +1922,7 @@ impl Console {
                 Field::SettingsFlags,
             ],
             Page::Runtimes => vec![Field::RuntimePath],
+            Page::Plugins => vec![Field::PluginPath],
             Page::Network => vec![
                 Field::ProxyServer,
                 Field::ProxyRemark,
@@ -1951,6 +1952,7 @@ impl Console {
             Field::SettingsPort => Some(&mut self.settings.debug_port),
             Field::SettingsFlags => Some(&mut self.settings.flags),
             Field::RuntimePath => Some(&mut self.settings.runtime_path),
+            Field::PluginPath => Some(&mut self.settings.plugin_path),
             Field::ProxyServer => Some(&mut self.settings.proxy_server),
             Field::ProxyRemark => Some(&mut self.settings.proxy_remark),
             Field::ProxyUser => Some(&mut self.settings.proxy_user),

@@ -6,6 +6,11 @@ use ytray_core::{engine::Engine, models::ComputerUseSettings, paths};
 mod cli;
 
 fn main() {
+    if let Some(caller) = std::env::args().nth(1) {
+        if ytray_core::browser_host::run_if_requested(&caller) {
+            return;
+        }
+    }
     let options = cli::Options::parse(std::env::args().skip(1));
     if options.help {
         cli::print_help();

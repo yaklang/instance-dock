@@ -110,3 +110,13 @@ pub fn thumbnail_file(instance_id: &uuid::Uuid) -> PathBuf {
 pub fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ytray"))
 }
+
+/// Stable launcher path for native messaging. Inside an AppImage the running
+/// executable lives in a temporary mount; `$APPIMAGE` survives after YTray
+/// exits, which matters because browsers outlive the launcher.
+pub fn launcher_executable() -> PathBuf {
+    std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(current_exe)
+}

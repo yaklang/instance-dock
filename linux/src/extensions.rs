@@ -47,13 +47,15 @@ pub fn chromium_extension_id(path: &Path, manifest_key: Option<&str>) -> Option<
 }
 
 pub fn chromium_extension_id_for_plugin(plugin: &BrowserPlugin) -> Option<String> {
-    if !plugin.path.join("manifest.json").is_file() {
+    chromium_extension_id_for_directory(&plugin.path)
+}
+
+pub fn chromium_extension_id_for_directory(path: &Path) -> Option<String> {
+    if !path.join("manifest.json").is_file() {
         return None;
     }
-    let key = read_manifest(&plugin.path)
-        .ok()
-        .and_then(|manifest| manifest.key);
-    chromium_extension_id(&plugin.path, key.as_deref())
+    let key = read_manifest(path).ok().and_then(|manifest| manifest.key);
+    chromium_extension_id(path, key.as_deref())
 }
 
 pub fn canonical_path(path: &Path) -> PathBuf {
